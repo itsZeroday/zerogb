@@ -1009,3 +1009,119 @@ fn hardware_clock_persists_across_execution_runs() {
     assert_eq!(emulator.bus().clock().total_machine_cycles(), 4);
     assert_eq!(emulator.bus().clock().total_dots(), 16);
 }
+#[test]
+fn executes_lcd_scanline_polling_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+
+    let program = [
+        0xF0, 0x44, // LDH A, ($44)
+        0xFE, 0x91, // CP $91
+        0x20, 0xFA, // JR NZ, -6
+        0x3E, 0x42, // LD A, $42
+        0xEA, 0x00, 0xC0, // LD ($C000), A
+        0xC3, 0x0B, 0x01, // JP $010B
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let initial = emulator.run(100);
+
+    assert_eq!(initial.instructions, 100);
+
+    // The polling loop should not have completed yet.
+    assert_eq!(emulator.bus().read_byte(0xC000), 0);
+
+    let result = emulator.run(7_000);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    // The program escaped the polling loop.
+    assert_eq!(emulator.bus().read_byte(0xC000), 0x42);
+    assert_eq!(emulator.cpu().registers.pc, 0x010B);
+}
+#[test]
+fn ppu_continues_advancing_while_cpu_is_halted() {
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+
+    rom[0x0100] = 0x76; // HALT
+
+    let cartridge = Cartridge::new(rom).unwrap();
+
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(114);
+
+    // HALT is the only executed instruction.
+    assert_eq!(result.instructions, 1);
+
+    // HALT idle events still advance time.
+    assert_eq!(result.cycles, 456);
+
+    assert_eq!(emulator.cpu().registers.pc, 0x0101);
+
+    assert_eq!(emulator.bus().clock().total_dots(), 456);
+
+    assert_eq!(emulator.bus().ppu().ly(), 1);
+    assert_eq!(emulator.bus().ppu().dot(), 0);
+}
+#[test]
+fn vblank_interrupt_wakes_halted_cpu() {
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+
+    // Cartridge entry program.
+    let program = [
+        0x3E, 0x01, // LD A, $01
+        0xEA, 0xFF, 0xFF, // LD ($FFFF), A
+        0xFB, // EI
+        0x76, // HALT
+        0xD3, // Illegal opcode
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    // VBlank interrupt handler at address $0040.
+    let handler = [
+        0x3E, 0x42, // LD A, $42
+        0xEA, 0x00, 0xC0, // LD ($C000), A
+        0xC3, 0x45, 0x00, // JP $0045
+    ];
+
+    let start = 0x0040;
+    let end = start + handler.len();
+
+    rom[start..end].copy_from_slice(&handler);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(17_000);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    // The PPU generated a VBlank interrupt.
+    assert_eq!(emulator.bus().ppu().vblank_count(), 1);
+
+    // The CPU woke and executed the interrupt handler.
+    assert_eq!(emulator.bus().read_byte(0xC000), 0x42);
+    assert_eq!(emulator.cpu().registers.pc, 0x0045);
+
+    // Interrupt servicing acknowledged the request.
+    assert_eq!(emulator.bus().read_byte(0xFF0F) & 0x01, 0);
+}

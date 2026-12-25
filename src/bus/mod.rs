@@ -1,9 +1,11 @@
 use crate::cartridge::Cartridge;
 use crate::clock::{CpuSpeed, HardwareClock};
+use crate::ppu::Ppu;
 
 const WRAM_SIZE: usize = 8 * 1024;
 const HRAM_SIZE: usize = 0x7F;
 const INTERRUPT_MASK: u8 = 0x1F;
+const VBLANK_INTERRUPT_MASK: u8 = 0x01;
 
 /// Connects the Game Boy's hardware components.
 #[derive(Debug)]
@@ -11,9 +13,12 @@ pub struct Bus {
     cartridge: Cartridge,
     wram: [u8; WRAM_SIZE],
     hram: [u8; HRAM_SIZE],
+
     interrupt_enable: u8,
     interrupt_flags: u8,
+
     clock: HardwareClock,
+    ppu: Ppu,
 
     #[cfg(test)]
     flat_test_memory: Option<Box<[u8]>>,
@@ -26,9 +31,12 @@ impl Bus {
             cartridge,
             wram: [0; WRAM_SIZE],
             hram: [0; HRAM_SIZE],
+
             interrupt_enable: 0,
             interrupt_flags: 0,
+
             clock: HardwareClock::new(),
+            ppu: Ppu::post_boot(),
 
             #[cfg(test)]
             flat_test_memory: None,
@@ -39,12 +47,27 @@ impl Bus {
     pub fn clock(&self) -> &HardwareClock {
         &self.clock
     }
-
-    /// Advances hardware time by elapsed CPU T-cycles.
-    pub(crate) fn advance_cpu_cycles(&mut self, cycles: u32) {
-        self.clock.advance(cycles, CpuSpeed::Normal);
+    /// Returns a read-only reference to the PPU.
+    pub fn ppu(&self) -> &Ppu {
+        &self.ppu
     }
+    /// Advances hardware using elapsed CPU cycles.
+    pub(crate) fn advance_cpu_cycles(&mut self, cycles: u32) {
+        let dots = self.clock.advance(cycles, CpuSpeed::Normal);
 
+        // Independent CPU tests must remain isolated from
+        // production hardware behavior.
+        #[cfg(test)]
+        if self.flat_test_memory.is_some() {
+            return;
+        }
+
+        let events = self.ppu.advance(dots);
+
+        if events.vblank_entries > 0 {
+            self.request_interrupt(VBLANK_INTERRUPT_MASK);
+        }
+    }
     /// Enables a flat 64 KiB address space for isolated CPU tests.
     ///
     /// Existing flat memory and elapsed hardware time are reset
@@ -83,6 +106,10 @@ impl Bus {
             0xFF80..=0xFFFE => self.hram[(address - 0xFF80) as usize],
 
             0xFFFF => self.interrupt_enable,
+
+            // LCD control and scanline registers.
+            0xFF40 => self.ppu.lcdc(),
+            0xFF44 => self.ppu.ly(),
 
             _ => 0xFF,
         }
@@ -124,6 +151,11 @@ impl Bus {
             0xFFFF => {
                 self.interrupt_enable = value;
             }
+            // LCD control register.
+            0xFF40 => self.ppu.write_lcdc(value),
+
+            // LY is a read-only hardware register.
+            0xFF44 => {}
 
             _ => {}
         }
@@ -634,5 +666,95 @@ mod tests {
         assert_eq!(bus.clock().total_cpu_t_cycles(), 16);
         assert_eq!(bus.clock().total_machine_cycles(), 4);
         assert_eq!(bus.clock().total_dots(), 16);
+    }
+    #[test]
+    fn exposes_post_boot_lcd_registers() {
+        let bus = create_test_bus();
+
+        assert_eq!(bus.read_byte(0xFF40), 0x91);
+        assert_eq!(bus.read_byte(0xFF44), 0);
+        assert!(bus.ppu().lcd_enabled());
+    }
+
+    #[test]
+    fn advances_ppu_with_hardware_clock() {
+        let mut bus = create_test_bus();
+
+        bus.advance_cpu_cycles(456);
+
+        assert_eq!(bus.clock().total_dots(), 456);
+
+        assert_eq!(bus.ppu().scanline(), 1);
+        assert_eq!(bus.ppu().ly(), 1);
+        assert_eq!(bus.ppu().dot(), 0);
+
+        assert_eq!(bus.read_byte(0xFF44), 1);
+    }
+
+    #[test]
+    fn lcd_scanline_register_is_read_only() {
+        let mut bus = create_test_bus();
+
+        bus.advance_cpu_cycles(456 * 5);
+
+        assert_eq!(bus.read_byte(0xFF44), 5);
+
+        bus.write_byte(0xFF44, 0x91);
+
+        assert_eq!(bus.read_byte(0xFF44), 5);
+    }
+
+    #[test]
+    fn disabling_lcd_does_not_stop_hardware_clock() {
+        let mut bus = create_test_bus();
+
+        bus.advance_cpu_cycles(456);
+
+        bus.write_byte(0xFF40, 0x11);
+
+        assert!(!bus.ppu().lcd_enabled());
+        assert_eq!(bus.read_byte(0xFF44), 0);
+
+        bus.advance_cpu_cycles(456);
+
+        assert_eq!(bus.clock().total_dots(), 912);
+        assert_eq!(bus.ppu().ly(), 0);
+        assert_eq!(bus.ppu().dot(), 0);
+
+        bus.write_byte(0xFF40, 0x91);
+
+        bus.advance_cpu_cycles(456);
+
+        assert!(bus.ppu().lcd_enabled());
+        assert_eq!(bus.ppu().ly(), 1);
+        assert_eq!(bus.clock().total_dots(), 1368);
+    }
+
+    #[test]
+    fn requests_vblank_interrupt_at_correct_boundary() {
+        let mut bus = create_test_bus();
+
+        bus.advance_cpu_cycles(456 * 144 - 4);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x01, 0);
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.ppu().ly(), 144);
+        assert_eq!(bus.read_byte(0xFF0F) & 0x01, 1);
+
+        // Clear the VBlank interrupt request.
+        bus.write_byte(0xFF0F, 0);
+
+        // Remaining in VBlank must not repeatedly request it.
+        bus.advance_cpu_cycles(456);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x01, 0);
+
+        // Enter the next frame's VBlank period.
+        bus.advance_cpu_cycles(crate::ppu::DOTS_PER_FRAME - 456);
+
+        assert_eq!(bus.ppu().ly(), 144);
+        assert_eq!(bus.read_byte(0xFF0F) & 0x01, 1);
     }
 }

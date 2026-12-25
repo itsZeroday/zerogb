@@ -121,6 +121,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         emulator.bus().clock().total_machine_cycles()
     );
 
+    let ppu = emulator.bus().ppu();
+
+    println!();
+    println!("Final PPU Status");
+    println!("--------------------------------");
+
+    println!("LCD Enabled:          {}", ppu.lcd_enabled());
+
+    println!("LCD Control:          0x{:02X}", ppu.lcdc());
+
+    println!("Physical Scanline:    {}", ppu.scanline());
+
+    println!("LY Register:          {}", ppu.ly());
+
+    println!("Current Dot:          {}", ppu.dot());
+
+    println!("PPU Mode:             {:?}", ppu.mode());
+
+    println!("PPU Mode Number:      {}", ppu.mode() as u8);
+
+    println!("VBlank Entries:       {}", ppu.vblank_count());
+
+    println!("Completed Frames:     {}", ppu.completed_frames());
+
     let registers = &emulator.cpu().registers;
 
     println!("\nFinal CPU Registers");
