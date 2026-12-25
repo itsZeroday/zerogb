@@ -8,10 +8,9 @@ use crate::bus::Bus;
 use crate::model::Model;
 
 use error::CpuError;
-use instructions::Instruction;
+use instructions::{IndirectAddress, Instruction};
 use registers::Registers;
 
-/// The Game Boy's SM83 processor.
 #[derive(Debug, Default)]
 pub struct Cpu {
     pub registers: Registers,
@@ -19,14 +18,12 @@ pub struct Cpu {
 }
 
 impl Cpu {
-    /// Creates a zero-initialized processor.
+    /// Creates a CPU with zero-initialized registers.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a processor with post-boot register values.
-    ///
-    /// CGB initialization assumes native color mode.
+    /// Creates a CPU using post-boot register values.
     pub fn post_boot(model: Model, header_checksum: u8) -> Self {
         let mut cpu = Self::new();
 
@@ -54,7 +51,7 @@ impl Cpu {
         cpu
     }
 
-    /// Fetches a byte at PC and advances PC by one.
+    /// Fetches one byte and advances the program counter.
     pub fn fetch_byte(&mut self, bus: &Bus) -> u8 {
         let value = bus.read_byte(self.registers.pc);
 
@@ -63,7 +60,7 @@ impl Cpu {
         value
     }
 
-    /// Fetches a 16-bit little-endian value and advances PC by two.
+    /// Fetches a little-endian 16-bit value.
     pub fn fetch_word(&mut self, bus: &Bus) -> u16 {
         let low = self.fetch_byte(bus);
         let high = self.fetch_byte(bus);
@@ -71,9 +68,40 @@ impl Cpu {
         u16::from_le_bytes([low, high])
     }
 
-    /// Returns the number of T-cycles consumed by executed instructions.
+    /// Returns the cumulative number of executed T-cycles.
     pub fn total_cycles(&self) -> u64 {
         self.total_cycles
+    }
+
+    /// Resolves an indirect addressing mode into a memory address.
+    fn indirect_address(&self, mode: IndirectAddress) -> u16 {
+        match mode {
+            IndirectAddress::BC => self.registers.bc(),
+            IndirectAddress::DE => self.registers.de(),
+
+            IndirectAddress::HL | IndirectAddress::HLIncrement | IndirectAddress::HLDecrement => {
+                self.registers.hl()
+            }
+        }
+    }
+
+    /// Applies any register adjustment after a memory access.
+    fn finish_indirect_access(&mut self, mode: IndirectAddress) {
+        match mode {
+            IndirectAddress::HLIncrement => {
+                let next = self.registers.hl().wrapping_add(1);
+
+                self.registers.set_hl(next);
+            }
+
+            IndirectAddress::HLDecrement => {
+                let next = self.registers.hl().wrapping_sub(1);
+
+                self.registers.set_hl(next);
+            }
+
+            IndirectAddress::BC | IndirectAddress::DE | IndirectAddress::HL => {}
+        }
     }
 
     /// Fetches, decodes, and executes one instruction.
@@ -85,6 +113,7 @@ impl Cpu {
 
         let instruction = match Instruction::decode(opcode) {
             Some(instruction) => instruction,
+
             None => {
                 self.registers.pc = address;
 
@@ -120,6 +149,39 @@ impl Cpu {
                 self.registers.write8(destination, value);
 
                 4
+            }
+
+            Instruction::LoadFromMemory {
+                destination,
+                address,
+            } => {
+                let location = self.indirect_address(address);
+                let value = bus.read_byte(location);
+
+                self.registers.write8(destination, value);
+                self.finish_indirect_access(address);
+
+                8
+            }
+
+            Instruction::StoreToMemory { address, source } => {
+                let location = self.indirect_address(address);
+                let value = self.registers.read8(source);
+
+                bus.write_byte(location, value);
+
+                self.finish_indirect_access(address);
+
+                8
+            }
+
+            Instruction::StoreImmediateToHl => {
+                let value = self.fetch_byte(bus);
+                let location = self.registers.hl();
+
+                bus.write_byte(location, value);
+
+                12
             }
 
             Instruction::JumpAbsolute => {
@@ -675,5 +737,217 @@ mod tests {
 
         assert_eq!(cpu.registers.a, 0x42);
         assert_eq!(cpu.registers.pc, 0xC001);
+    }
+    #[test]
+    fn executes_all_indirect_hl_loads() {
+        let cases = [
+            (0x46, Register8::B),
+            (0x4E, Register8::C),
+            (0x56, Register8::D),
+            (0x5E, Register8::E),
+            (0x66, Register8::H),
+            (0x6E, Register8::L),
+            (0x7E, Register8::A),
+        ];
+
+        for (opcode, register) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.set_hl(0xC123);
+            cpu.registers.set_f(0xB0);
+
+            bus.write_byte(0xC000, opcode);
+            bus.write_byte(0xC123, 0x42);
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+
+            assert_eq!(cpu.registers.read8(register), 0x42);
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.registers.f(), 0xB0);
+            assert_eq!(bus.read_byte(0xC123), 0x42);
+
+            let expected_hl = match register {
+                Register8::H => 0x4223,
+                Register8::L => 0xC142,
+                _ => 0xC123,
+            };
+
+            assert_eq!(cpu.registers.hl(), expected_hl);
+        }
+    }
+
+    #[test]
+    fn executes_all_indirect_hl_stores() {
+        let cases = [
+            (0x70, Register8::B),
+            (0x71, Register8::C),
+            (0x72, Register8::D),
+            (0x73, Register8::E),
+            (0x74, Register8::H),
+            (0x75, Register8::L),
+            (0x77, Register8::A),
+        ];
+
+        for (opcode, register) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.write8(register, 0x42);
+            cpu.registers.set_hl(0xC123);
+            cpu.registers.set_f(0xB0);
+
+            let expected = cpu.registers.read8(register);
+
+            bus.write_byte(0xC000, opcode);
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+
+            assert_eq!(bus.read_byte(0xC123), expected);
+            assert_eq!(cpu.registers.read8(register), expected);
+            assert_eq!(cpu.registers.hl(), 0xC123);
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.registers.f(), 0xB0);
+        }
+    }
+
+    #[test]
+    fn executes_bc_and_de_memory_operations() {
+        let cases = [(0x02, 0x0A, Register16::BC), (0x12, 0x1A, Register16::DE)];
+
+        for (store, load, register) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.write16(register, 0xC123);
+            cpu.registers.a = 0x42;
+            cpu.registers.set_f(0xF0);
+
+            bus.write_byte(0xC000, store);
+            bus.write_byte(0xC001, load);
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+            assert_eq!(bus.read_byte(0xC123), 0x42);
+
+            cpu.registers.a = 0;
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+
+            assert_eq!(cpu.registers.a, 0x42);
+            assert_eq!(cpu.registers.read16(register), 0xC123);
+            assert_eq!(cpu.registers.f(), 0xF0);
+            assert_eq!(cpu.registers.pc, 0xC002);
+            assert_eq!(cpu.total_cycles(), 16);
+        }
+    }
+
+    #[test]
+    fn executes_immediate_hl_store() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_hl(0xC123);
+        cpu.registers.set_f(0xF0);
+
+        bus.write_byte(0xC000, 0x36);
+        bus.write_byte(0xC001, 0x42);
+
+        assert_eq!(cpu.step(&mut bus), Ok(12));
+
+        assert_eq!(bus.read_byte(0xC123), 0x42);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert_eq!(cpu.registers.f(), 0xF0);
+    }
+    #[test]
+    fn adjusts_hl_after_memory_stores() {
+        let cases = [(0x22, 0xC124), (0x32, 0xC122)];
+
+        for (opcode, expected_hl) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.set_hl(0xC123);
+            cpu.registers.a = 0x42;
+            cpu.registers.set_f(0xF0);
+
+            bus.write_byte(0xC000, opcode);
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+
+            assert_eq!(bus.read_byte(0xC123), 0x42);
+            assert_eq!(bus.read_byte(expected_hl), 0x00);
+            assert_eq!(cpu.registers.hl(), expected_hl);
+            assert_eq!(cpu.registers.a, 0x42);
+            assert_eq!(cpu.registers.f(), 0xF0);
+            assert_eq!(cpu.registers.pc, 0xC001);
+        }
+    }
+
+    #[test]
+    fn adjusts_hl_after_memory_loads() {
+        let cases = [(0x2A, 0xC124), (0x3A, 0xC122)];
+
+        for (opcode, expected_hl) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.set_hl(0xC123);
+            cpu.registers.set_f(0xF0);
+
+            bus.write_byte(0xC000, opcode);
+            bus.write_byte(0xC123, 0x42);
+            bus.write_byte(expected_hl, 0x99);
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+
+            assert_eq!(cpu.registers.a, 0x42);
+            assert_eq!(cpu.registers.hl(), expected_hl);
+            assert_eq!(cpu.registers.f(), 0xF0);
+            assert_eq!(cpu.registers.pc, 0xC001);
+        }
+    }
+
+    #[test]
+    fn hl_increment_wraps_address_space() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_hl(0xFFFF);
+        cpu.registers.a = 0x42;
+
+        // LD (HL+), A
+        bus.write_byte(0xC000, 0x22);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(bus.read_byte(0xFFFF), 0x42);
+        assert_eq!(cpu.registers.hl(), 0x0000);
+    }
+
+    #[test]
+    fn hl_decrement_wraps_address_space() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_hl(0x0000);
+
+        // LD A, (HL-)
+        bus.write_byte(0xC000, 0x3A);
+
+        let expected = bus.read_byte(0x0000);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, expected);
+        assert_eq!(cpu.registers.hl(), 0xFFFF);
     }
 }

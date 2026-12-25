@@ -118,3 +118,75 @@ fn executes_register_transfer_program() {
     assert_eq!(registers.f(), 0x80);
     assert_eq!(registers.pc, 0x0109);
 }
+#[test]
+fn executes_indirect_memory_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x21, 0x00, 0xC0, // LD HL, $C000
+        0x3E, 0x42, // LD A, $42
+        0x22, // LD (HL+), A
+        0x36, 0x99, // LD (HL), $99
+        0x46, // LD B, (HL)
+        0x3A, // LD A, (HL-)
+        0x4E, // LD C, (HL)
+        0x00, // NOP
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(8);
+
+    assert_eq!(result.instructions, 8);
+    assert_eq!(result.cycles, 68);
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.bus().read_byte(0xC000), 0x42);
+    assert_eq!(emulator.bus().read_byte(0xC001), 0x99);
+
+    let registers = &emulator.cpu().registers;
+
+    assert_eq!(registers.a, 0x99);
+    assert_eq!(registers.b, 0x99);
+    assert_eq!(registers.c, 0x42);
+    assert_eq!(registers.hl(), 0xC000);
+    assert_eq!(registers.f(), 0x80);
+    assert_eq!(registers.pc, 0x010C);
+}
+
+#[test]
+fn cpu_memory_operations_respect_bus_mirroring() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x21, 0x23, 0xC1, // LD HL, $C123
+        0x36, 0x42, // LD (HL), $42
+        0x21, 0x23, 0xE1, // LD HL, $E123
+        0x7E, // LD A, (HL)
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(4);
+
+    assert_eq!(result.instructions, 4);
+    assert_eq!(result.cycles, 44);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.cpu().registers.a, 0x42);
+    assert_eq!(emulator.bus().read_byte(0xC123), 0x42);
+    assert_eq!(emulator.bus().read_byte(0xE123), 0x42);
+}

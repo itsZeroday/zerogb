@@ -2,10 +2,21 @@
 
 use super::registers::{Register8, Register16};
 
+/// Register-based memory addressing modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndirectAddress {
+    BC,
+    DE,
+    HL,
+    HLIncrement,
+    HLDecrement,
+}
+
 /// Instructions currently supported by the processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
     Nop,
+
     Load8Immediate(Register8),
     Load16Immediate(Register16),
 
@@ -13,6 +24,18 @@ pub enum Instruction {
         destination: Register8,
         source: Register8,
     },
+
+    LoadFromMemory {
+        destination: Register8,
+        address: IndirectAddress,
+    },
+
+    StoreToMemory {
+        address: IndirectAddress,
+        source: Register8,
+    },
+
+    StoreImmediateToHl,
 
     JumpAbsolute,
 }
@@ -38,16 +61,75 @@ impl Instruction {
             0x21 => Some(Self::Load16Immediate(Register16::HL)),
             0x31 => Some(Self::Load16Immediate(Register16::SP)),
 
-            // Register-to-register loads.
+            // Indirect accumulator stores.
+            0x02 => Some(Self::StoreToMemory {
+                address: IndirectAddress::BC,
+                source: Register8::A,
+            }),
+
+            0x12 => Some(Self::StoreToMemory {
+                address: IndirectAddress::DE,
+                source: Register8::A,
+            }),
+
+            0x22 => Some(Self::StoreToMemory {
+                address: IndirectAddress::HLIncrement,
+                source: Register8::A,
+            }),
+
+            0x32 => Some(Self::StoreToMemory {
+                address: IndirectAddress::HLDecrement,
+                source: Register8::A,
+            }),
+
+            // Indirect accumulator loads.
+            0x0A => Some(Self::LoadFromMemory {
+                destination: Register8::A,
+                address: IndirectAddress::BC,
+            }),
+
+            0x1A => Some(Self::LoadFromMemory {
+                destination: Register8::A,
+                address: IndirectAddress::DE,
+            }),
+
+            0x2A => Some(Self::LoadFromMemory {
+                destination: Register8::A,
+                address: IndirectAddress::HLIncrement,
+            }),
+
+            0x3A => Some(Self::LoadFromMemory {
+                destination: Register8::A,
+                address: IndirectAddress::HLDecrement,
+            }),
+
+            // Immediate memory store.
+            0x36 => Some(Self::StoreImmediateToHl),
+
+            // HALT is not a load instruction.
+            0x76 => None,
+
+            // Register and indirect HL loads.
             0x40..=0x7F => {
-                let destination = Register8::from_encoding((opcode >> 3) & 0b111)?;
+                let destination_bits = (opcode >> 3) & 0b111;
+                let source_bits = opcode & 0b111;
 
-                let source = Register8::from_encoding(opcode & 0b111)?;
+                match (destination_bits, source_bits) {
+                    (6, source) => Some(Self::StoreToMemory {
+                        address: IndirectAddress::HL,
+                        source: Register8::from_encoding(source)?,
+                    }),
 
-                Some(Self::Load8 {
-                    destination,
-                    source,
-                })
+                    (destination, 6) => Some(Self::LoadFromMemory {
+                        destination: Register8::from_encoding(destination)?,
+                        address: IndirectAddress::HL,
+                    }),
+
+                    (destination, source) => Some(Self::Load8 {
+                        destination: Register8::from_encoding(destination)?,
+                        source: Register8::from_encoding(source)?,
+                    }),
+                }
             }
 
             // Control flow.
@@ -117,12 +199,12 @@ mod tests {
     }
 
     #[test]
-    fn supports_exactly_sixty_two_primary_opcodes() {
+    fn supports_exactly_eighty_five_primary_opcodes() {
         let supported = (0u8..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(supported, 62);
+        assert_eq!(supported, 85);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -173,14 +255,94 @@ mod tests {
     }
 
     #[test]
-    fn excludes_memory_loads_and_halt() {
+    fn excludes_halt_from_load_matrix() {
         for opcode in 0x40u8..=0x7F {
-            let destination = (opcode >> 3) & 0b111;
-            let source = opcode & 0b111;
-
-            if destination == 6 || source == 6 {
-                assert_eq!(Instruction::decode(opcode), None);
-            }
+            assert_eq!(Instruction::decode(opcode).is_some(), opcode != 0x76);
         }
+    }
+    #[test]
+    fn decodes_all_indirect_hl_loads() {
+        let registers = [
+            (0, Register8::B),
+            (1, Register8::C),
+            (2, Register8::D),
+            (3, Register8::E),
+            (4, Register8::H),
+            (5, Register8::L),
+            (7, Register8::A),
+        ];
+
+        for (encoding, register) in registers {
+            let opcode = 0x46 | (encoding << 3);
+
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::LoadFromMemory {
+                    destination: register,
+                    address: IndirectAddress::HL,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_all_indirect_hl_stores() {
+        let registers = [
+            (0, Register8::B),
+            (1, Register8::C),
+            (2, Register8::D),
+            (3, Register8::E),
+            (4, Register8::H),
+            (5, Register8::L),
+            (7, Register8::A),
+        ];
+
+        for (encoding, register) in registers {
+            let opcode = 0x70 | encoding;
+
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::StoreToMemory {
+                    address: IndirectAddress::HL,
+                    source: register,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_indirect_accumulator_operations() {
+        let cases = [
+            (0x02, 0x0A, IndirectAddress::BC),
+            (0x12, 0x1A, IndirectAddress::DE),
+            (0x22, 0x2A, IndirectAddress::HLIncrement),
+            (0x32, 0x3A, IndirectAddress::HLDecrement),
+        ];
+
+        for (store, load, address) in cases {
+            assert_eq!(
+                Instruction::decode(store),
+                Some(Instruction::StoreToMemory {
+                    address,
+                    source: Register8::A,
+                })
+            );
+
+            assert_eq!(
+                Instruction::decode(load),
+                Some(Instruction::LoadFromMemory {
+                    destination: Register8::A,
+                    address,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_immediate_hl_store() {
+        assert_eq!(
+            Instruction::decode(0x36),
+            Some(Instruction::StoreImmediateToHl)
+        );
     }
 }
