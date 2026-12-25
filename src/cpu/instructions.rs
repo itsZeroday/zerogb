@@ -57,6 +57,14 @@ pub enum ArithmeticSource {
     Immediate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    NotZero,
+    Zero,
+    NotCarry,
+    Carry,
+}
+
 /// A decoded SM83 instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
@@ -107,6 +115,9 @@ pub enum Instruction {
     LoadHlFromSpOffset,
 
     JumpAbsolute,
+    JumpRelative(Option<Condition>),
+    JumpAbsoluteConditional(Condition),
+    JumpHl,
 }
 
 impl Instruction {
@@ -318,7 +329,26 @@ impl Instruction {
             0xE8 => Some(Self::AddSpOffset),
             0xF8 => Some(Self::LoadHlFromSpOffset),
 
+            // Relative jumps.
+            0x18 => Some(Self::JumpRelative(None)),
+            0x20 => Some(Self::JumpRelative(Some(Condition::NotZero))),
+            0x28 => Some(Self::JumpRelative(Some(Condition::Zero))),
+            0x30 => Some(Self::JumpRelative(Some(Condition::NotCarry))),
+            0x38 => Some(Self::JumpRelative(Some(Condition::Carry))),
+
+            // Unconditional absolute jump.
             0xC3 => Some(Self::JumpAbsolute),
+
+            // Conditional absolute jumps.
+            0xC2 => Some(Self::JumpAbsoluteConditional(Condition::NotZero)),
+            0xCA => Some(Self::JumpAbsoluteConditional(Condition::Zero)),
+            0xD2 => Some(Self::JumpAbsoluteConditional(Condition::NotCarry)),
+            0xDA => Some(Self::JumpAbsoluteConditional(Condition::Carry)),
+
+            // Jump to the address contained in HL.
+            0xE9 => Some(Self::JumpHl),
+
+            // Unsupported primary opcodes.
             _ => None,
         }
     }
@@ -383,12 +413,12 @@ mod tests {
     }
 
     #[test]
-    fn supports_exactly_one_hundred_ninety_five_primary_opcodes() {
+    fn supports_exactly_two_hundred_five_primary_opcodes() {
         let count = (0..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(count, 195);
+        assert_eq!(count, 205);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -809,5 +839,48 @@ mod tests {
             Instruction::decode(0xF8),
             Some(Instruction::LoadHlFromSpOffset)
         );
+    }
+    #[test]
+    fn decodes_all_relative_jumps() {
+        use super::Condition;
+
+        let cases = [
+            (0x18, None),
+            (0x20, Some(Condition::NotZero)),
+            (0x28, Some(Condition::Zero)),
+            (0x30, Some(Condition::NotCarry)),
+            (0x38, Some(Condition::Carry)),
+        ];
+
+        for (opcode, condition) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::JumpRelative(condition))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_all_conditional_absolute_jumps() {
+        use super::Condition;
+
+        let cases = [
+            (0xC2, Condition::NotZero),
+            (0xCA, Condition::Zero),
+            (0xD2, Condition::NotCarry),
+            (0xDA, Condition::Carry),
+        ];
+
+        for (opcode, condition) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::JumpAbsoluteConditional(condition))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_jump_hl() {
+        assert_eq!(Instruction::decode(0xE9), Some(Instruction::JumpHl));
     }
 }

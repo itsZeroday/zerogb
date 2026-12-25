@@ -11,9 +11,10 @@ use crate::model::Model;
 
 use error::CpuError;
 use instructions::{
-    Arithmetic8, ArithmeticSource, HighAddress, IndirectAddress, Instruction, Operand8,
+    Arithmetic8, ArithmeticSource, Condition, HighAddress, IndirectAddress, Instruction, Operand8,
 };
-use registers::Registers;
+use registers::{Flag, Registers};
+
 #[derive(Debug, Default)]
 pub struct Cpu {
     pub registers: Registers,
@@ -119,6 +120,7 @@ impl Cpu {
 
         (address, cycles)
     }
+
     /// Reads an 8-bit register or memory operand.
     fn read_operand8(&self, bus: &Bus, operand: Operand8) -> u8 {
         match operand {
@@ -166,6 +168,20 @@ impl Cpu {
             }
         }
     }
+
+    /// Evaluates a condition against the current CPU flags.
+    fn condition_met(&self, condition: Condition) -> bool {
+        match condition {
+            Condition::NotZero => !self.registers.flag(Flag::Zero),
+
+            Condition::Zero => self.registers.flag(Flag::Zero),
+
+            Condition::NotCarry => !self.registers.flag(Flag::Carry),
+
+            Condition::Carry => self.registers.flag(Flag::Carry),
+        }
+    }
+
     /// Fetches, decodes, and executes one instruction.
     ///
     /// Returns the number of T-cycles consumed.
@@ -184,8 +200,10 @@ impl Cpu {
         };
 
         let cycles = match instruction {
+            // No operation.
             Instruction::Nop => 4,
 
+            // 8-bit immediate loads.
             Instruction::Load8Immediate(register) => {
                 let value = self.fetch_byte(bus);
 
@@ -194,6 +212,7 @@ impl Cpu {
                 8
             }
 
+            // 16-bit immediate loads.
             Instruction::Load16Immediate(register) => {
                 let value = self.fetch_word(bus);
 
@@ -202,6 +221,7 @@ impl Cpu {
                 12
             }
 
+            // Register-to-register loads.
             Instruction::Load8 {
                 destination,
                 source,
@@ -213,11 +233,13 @@ impl Cpu {
                 4
             }
 
+            // Indirect memory loads.
             Instruction::LoadFromMemory {
                 destination,
                 address,
             } => {
                 let location = self.indirect_address(address);
+
                 let value = bus.read_byte(location);
 
                 self.registers.write8(destination, value);
@@ -226,8 +248,10 @@ impl Cpu {
                 8
             }
 
+            // Indirect memory stores.
             Instruction::StoreToMemory { address, source } => {
                 let location = self.indirect_address(address);
+
                 let value = self.registers.read8(source);
 
                 bus.write_byte(location, value);
@@ -237,6 +261,7 @@ impl Cpu {
                 8
             }
 
+            // Immediate memory store.
             Instruction::StoreImmediateToHl => {
                 let value = self.fetch_byte(bus);
                 let location = self.registers.hl();
@@ -246,6 +271,7 @@ impl Cpu {
                 12
             }
 
+            // Absolute accumulator load.
             Instruction::LoadAccumulatorAbsolute => {
                 let address = self.fetch_word(bus);
 
@@ -254,6 +280,7 @@ impl Cpu {
                 16
             }
 
+            // Absolute accumulator store.
             Instruction::StoreAccumulatorAbsolute => {
                 let address = self.fetch_word(bus);
 
@@ -262,6 +289,7 @@ impl Cpu {
                 16
             }
 
+            // High-memory accumulator load.
             Instruction::LoadAccumulatorHigh(mode) => {
                 let (address, cycles) = self.high_address(bus, mode);
 
@@ -270,6 +298,7 @@ impl Cpu {
                 cycles
             }
 
+            // High-memory accumulator store.
             Instruction::StoreAccumulatorHigh(mode) => {
                 let (address, cycles) = self.high_address(bus, mode);
 
@@ -278,6 +307,7 @@ impl Cpu {
                 cycles
             }
 
+            // Store SP at an absolute memory address.
             Instruction::StoreStackPointerAbsolute => {
                 let address = self.fetch_word(bus);
 
@@ -286,11 +316,14 @@ impl Cpu {
                 20
             }
 
+            // Load SP from HL.
             Instruction::LoadStackPointerFromHl => {
                 self.registers.sp = self.registers.hl();
 
                 8
             }
+
+            // 8-bit increment.
             Instruction::Increment8(operand) => {
                 let value = self.read_operand8(bus, operand);
 
@@ -301,6 +334,7 @@ impl Cpu {
                 Self::operand8_modify_cycles(operand)
             }
 
+            // 8-bit decrement.
             Instruction::Decrement8(operand) => {
                 let value = self.read_operand8(bus, operand);
 
@@ -310,6 +344,8 @@ impl Cpu {
 
                 Self::operand8_modify_cycles(operand)
             }
+
+            // 8-bit accumulator arithmetic and logical operations.
             Instruction::Arithmetic8 { operation, source } => {
                 let (value, cycles) = self.arithmetic_source(bus, source);
 
@@ -347,6 +383,8 @@ impl Cpu {
 
                 cycles
             }
+
+            // 16-bit increment.
             Instruction::Increment16(register) => {
                 let value = self.registers.read16(register);
 
@@ -357,6 +395,7 @@ impl Cpu {
                 8
             }
 
+            // 16-bit decrement.
             Instruction::Decrement16(register) => {
                 let value = self.registers.read16(register);
 
@@ -367,6 +406,7 @@ impl Cpu {
                 8
             }
 
+            // 16-bit addition targeting HL.
             Instruction::AddHl(register) => {
                 let lhs = self.registers.hl();
                 let rhs = self.registers.read16(register);
@@ -378,6 +418,7 @@ impl Cpu {
                 8
             }
 
+            // ADD SP, e8.
             Instruction::AddSpOffset => {
                 let offset = self.fetch_byte(bus);
                 let sp = self.registers.sp;
@@ -389,6 +430,7 @@ impl Cpu {
                 16
             }
 
+            // LD HL, SP+e8.
             Instruction::LoadHlFromSpOffset => {
                 let offset = self.fetch_byte(bus);
                 let sp = self.registers.sp;
@@ -400,12 +442,54 @@ impl Cpu {
                 12
             }
 
+            // Unconditional absolute jump.
             Instruction::JumpAbsolute => {
-                let destination = self.fetch_word(bus);
+                let address = self.fetch_word(bus);
 
-                self.registers.pc = destination;
+                self.registers.pc = address;
 
                 16
+            }
+
+            // Unconditional and conditional relative jumps.
+            Instruction::JumpRelative(condition) => {
+                let offset = self.fetch_byte(bus);
+
+                let signed_offset = i16::from(offset as i8);
+
+                let taken = match condition {
+                    Some(condition) => self.condition_met(condition),
+
+                    None => true,
+                };
+
+                if taken {
+                    self.registers.pc = self.registers.pc.wrapping_add_signed(signed_offset);
+
+                    12
+                } else {
+                    8
+                }
+            }
+
+            // Conditional absolute jumps.
+            Instruction::JumpAbsoluteConditional(condition) => {
+                let address = self.fetch_word(bus);
+
+                if self.condition_met(condition) {
+                    self.registers.pc = address;
+
+                    16
+                } else {
+                    12
+                }
+            }
+
+            // Jump to the address contained in HL.
+            Instruction::JumpHl => {
+                self.registers.pc = self.registers.hl();
+
+                4
             }
         };
 
@@ -2066,5 +2150,145 @@ mod tests {
         assert_eq!(cpu.registers.de(), 0x2221);
         assert_eq!(cpu.registers.pc, 0xC007);
         assert_eq!(cpu.total_cycles(), 52);
+    }
+    #[test]
+    fn executes_relative_jumps() {
+        let cases = [(0x05, 0xC007), (0xFC, 0xBFFE), (0x00, 0xC002)];
+
+        for (offset, destination) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[0x18, offset]);
+
+            cpu.registers.set_af(0xA5F0);
+            cpu.registers.set_bc(0x1234);
+            cpu.registers.set_de(0x5678);
+            cpu.registers.set_hl(0x9ABC);
+            cpu.registers.sp = 0xFFFE;
+
+            let cycles = cpu.step(&mut bus).unwrap();
+
+            assert_eq!(cpu.registers.pc, destination);
+            assert_eq!(cpu.registers.af(), 0xA5F0);
+            assert_eq!(cpu.registers.bc(), 0x1234);
+            assert_eq!(cpu.registers.de(), 0x5678);
+            assert_eq!(cpu.registers.hl(), 0x9ABC);
+            assert_eq!(cpu.registers.sp, 0xFFFE);
+            assert_eq!(cycles, 12);
+            assert_eq!(cpu.total_cycles(), 12);
+        }
+    }
+
+    #[test]
+    fn relative_jumps_wrap_address_space() {
+        let (mut cpu, mut bus) = prepare_arithmetic16_test(&[]);
+
+        // FFFC: JR +4
+        bus.write_byte(0xFFFC, 0x18);
+        bus.write_byte(0xFFFD, 0x04);
+
+        cpu.registers.pc = 0xFFFC;
+
+        assert_eq!(cpu.step(&mut bus).unwrap(), 12);
+        assert_eq!(cpu.registers.pc, 0x0002);
+
+        // 0000: JR -4
+        let mut rom = vec![0; 0x8000];
+
+        rom[0x0000] = 0x18;
+        rom[0x0001] = 0xFC;
+        rom[0x014D] = 0xE7;
+
+        let cartridge = crate::cartridge::Cartridge::new(rom).unwrap();
+
+        let mut bus = Bus::new(cartridge);
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0x0000;
+
+        assert_eq!(cpu.step(&mut bus).unwrap(), 12);
+        assert_eq!(cpu.registers.pc, 0xFFFE);
+    }
+    #[test]
+    fn executes_all_conditional_relative_jumps() {
+        let cases = [
+            (0x20, 0x80, false),
+            (0x28, 0x80, true),
+            (0x30, 0x10, false),
+            (0x38, 0x10, true),
+        ];
+
+        for (opcode, mask, required) in cases {
+            for combination in 0..16u8 {
+                let flags = combination << 4;
+                let taken = ((flags & mask) != 0) == required;
+
+                let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode, 0x05]);
+
+                cpu.registers.set_f(flags);
+
+                let cycles = cpu.step(&mut bus).unwrap();
+
+                let expected_pc = if taken { 0xC007 } else { 0xC002 };
+
+                let expected_cycles = if taken { 12 } else { 8 };
+
+                assert_eq!(cpu.registers.pc, expected_pc);
+                assert_eq!(cpu.registers.f(), flags);
+                assert_eq!(cycles, expected_cycles);
+
+                assert_eq!(cpu.total_cycles(), u64::from(expected_cycles));
+            }
+        }
+    }
+    #[test]
+    fn executes_all_conditional_absolute_jumps() {
+        let cases = [
+            (0xC2, 0x80, false),
+            (0xCA, 0x80, true),
+            (0xD2, 0x10, false),
+            (0xDA, 0x10, true),
+        ];
+
+        for (opcode, mask, required) in cases {
+            for combination in 0..16u8 {
+                let flags = combination << 4;
+                let taken = ((flags & mask) != 0) == required;
+
+                let program = [opcode, 0x34, 0x12];
+
+                let (mut cpu, mut bus) = prepare_arithmetic16_test(&program);
+
+                cpu.registers.set_f(flags);
+
+                let cycles = cpu.step(&mut bus).unwrap();
+
+                let expected_pc = if taken { 0x1234 } else { 0xC003 };
+
+                let expected_cycles = if taken { 16 } else { 12 };
+
+                assert_eq!(cpu.registers.pc, expected_pc);
+                assert_eq!(cpu.registers.f(), flags);
+                assert_eq!(cycles, expected_cycles);
+
+                assert_eq!(cpu.total_cycles(), u64::from(expected_cycles));
+            }
+        }
+    }
+    #[test]
+    fn executes_jump_hl() {
+        let (mut cpu, mut bus) = prepare_arithmetic16_test(&[0xE9]);
+
+        cpu.registers.set_hl(0xC123);
+        cpu.registers.set_f(0xF0);
+
+        bus.write_byte(0xC123, 0xAB);
+
+        let cycles = cpu.step(&mut bus).unwrap();
+
+        assert_eq!(cpu.registers.pc, 0xC123);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(cpu.registers.f(), 0xF0);
+        assert_eq!(bus.read_byte(0xC123), 0xAB);
+        assert_eq!(cycles, 4);
+        assert_eq!(cpu.total_cycles(), 4);
     }
 }
