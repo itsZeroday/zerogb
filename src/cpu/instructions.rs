@@ -37,6 +37,26 @@ impl Operand8 {
     }
 }
 
+/// Arithmetic and logical operations targeting the accumulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arithmetic8 {
+    Add,
+    AddCarry,
+    Subtract,
+    SubtractCarry,
+    And,
+    Xor,
+    Or,
+    Compare,
+}
+
+/// Source of an accumulator arithmetic operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithmeticSource {
+    Operand(Operand8),
+    Immediate,
+}
+
 /// Instructions currently supported by the processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
@@ -73,6 +93,11 @@ pub enum Instruction {
 
     Increment8(Operand8),
     Decrement8(Operand8),
+
+    Arithmetic8 {
+        operation: Arithmetic8,
+        source: ArithmeticSource,
+    },
 
     JumpAbsolute,
 }
@@ -200,7 +225,67 @@ impl Instruction {
 
                 Some(Self::Decrement8(Operand8::from_encoding(encoding)?))
             }
+            // Register and memory accumulator operations.
+            0x80..=0xBF => {
+                let operation = match (opcode >> 3) & 0b111 {
+                    0 => Arithmetic8::Add,
+                    1 => Arithmetic8::AddCarry,
+                    2 => Arithmetic8::Subtract,
+                    3 => Arithmetic8::SubtractCarry,
+                    4 => Arithmetic8::And,
+                    5 => Arithmetic8::Xor,
+                    6 => Arithmetic8::Or,
+                    7 => Arithmetic8::Compare,
+                    _ => unreachable!(),
+                };
 
+                let operand = Operand8::from_encoding(opcode & 0b111)?;
+
+                Some(Self::Arithmetic8 {
+                    operation,
+                    source: ArithmeticSource::Operand(operand),
+                })
+            }
+
+            // Immediate arithmetic.
+            0xC6 => Some(Self::Arithmetic8 {
+                operation: Arithmetic8::Add,
+                source: ArithmeticSource::Immediate,
+            }),
+
+            0xCE => Some(Self::Arithmetic8 {
+                operation: Arithmetic8::AddCarry,
+                source: ArithmeticSource::Immediate,
+            }),
+
+            0xD6 => Some(Self::Arithmetic8 {
+                operation: Arithmetic8::Subtract,
+                source: ArithmeticSource::Immediate,
+            }),
+
+            0xDE => Some(Self::Arithmetic8 {
+                operation: Arithmetic8::SubtractCarry,
+                source: ArithmeticSource::Immediate,
+            }),
+            0xE6 => Some(Self::Arithmetic8 {
+                operation: Arithmetic8::And,
+                source: ArithmeticSource::Immediate,
+            }),
+
+            0xEE => Some(Self::Arithmetic8 {
+                operation: Arithmetic8::Xor,
+                source: ArithmeticSource::Immediate,
+            }),
+
+            0xF6 => Some(Self::Arithmetic8 {
+                operation: Arithmetic8::Or,
+                source: ArithmeticSource::Immediate,
+            }),
+
+            0xFE => Some(Self::Arithmetic8 {
+                operation: Arithmetic8::Compare,
+                source: ArithmeticSource::Immediate,
+            }),
             // Control flow.
             0xC3 => Some(Self::JumpAbsolute),
 
@@ -268,12 +353,12 @@ mod tests {
     }
 
     #[test]
-    fn supports_exactly_one_hundred_nine_primary_opcodes() {
+    fn supports_exactly_one_hundred_eighty_one_primary_opcodes() {
         let supported = (0u8..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(supported, 109);
+        assert_eq!(supported, 181);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -528,6 +613,110 @@ mod tests {
             assert_eq!(
                 Instruction::decode(opcode),
                 Some(Instruction::Decrement8(operand))
+            );
+        }
+    }
+    #[test]
+    fn decodes_all_register_and_memory_arithmetic() {
+        let operations = [
+            (0x80, Arithmetic8::Add),
+            (0x88, Arithmetic8::AddCarry),
+            (0x90, Arithmetic8::Subtract),
+            (0x98, Arithmetic8::SubtractCarry),
+        ];
+
+        let operands = [
+            Operand8::Register(Register8::B),
+            Operand8::Register(Register8::C),
+            Operand8::Register(Register8::D),
+            Operand8::Register(Register8::E),
+            Operand8::Register(Register8::H),
+            Operand8::Register(Register8::L),
+            Operand8::MemoryHl,
+            Operand8::Register(Register8::A),
+        ];
+
+        for (base, operation) in operations {
+            for (index, operand) in operands.into_iter().enumerate() {
+                assert_eq!(
+                    Instruction::decode(base + index as u8),
+                    Some(Instruction::Arithmetic8 {
+                        operation,
+                        source: ArithmeticSource::Operand(operand,),
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_all_immediate_arithmetic() {
+        let cases = [
+            (0xC6, Arithmetic8::Add),
+            (0xCE, Arithmetic8::AddCarry),
+            (0xD6, Arithmetic8::Subtract),
+            (0xDE, Arithmetic8::SubtractCarry),
+        ];
+
+        for (opcode, operation) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Arithmetic8 {
+                    operation,
+                    source: ArithmeticSource::Immediate,
+                })
+            );
+        }
+    }
+    #[test]
+    fn decodes_all_register_and_memory_logical_operations() {
+        let operations = [
+            (0xA0, Arithmetic8::And),
+            (0xA8, Arithmetic8::Xor),
+            (0xB0, Arithmetic8::Or),
+            (0xB8, Arithmetic8::Compare),
+        ];
+
+        let operands = [
+            Operand8::Register(Register8::B),
+            Operand8::Register(Register8::C),
+            Operand8::Register(Register8::D),
+            Operand8::Register(Register8::E),
+            Operand8::Register(Register8::H),
+            Operand8::Register(Register8::L),
+            Operand8::MemoryHl,
+            Operand8::Register(Register8::A),
+        ];
+
+        for (base, operation) in operations {
+            for (index, operand) in operands.into_iter().enumerate() {
+                assert_eq!(
+                    Instruction::decode(base + index as u8),
+                    Some(Instruction::Arithmetic8 {
+                        operation,
+                        source: ArithmeticSource::Operand(operand,),
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_all_immediate_logical_operations() {
+        let cases = [
+            (0xE6, Arithmetic8::And),
+            (0xEE, Arithmetic8::Xor),
+            (0xF6, Arithmetic8::Or),
+            (0xFE, Arithmetic8::Compare),
+        ];
+
+        for (opcode, operation) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Arithmetic8 {
+                    operation,
+                    source: ArithmeticSource::Immediate,
+                })
             );
         }
     }

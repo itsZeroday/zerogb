@@ -373,3 +373,152 @@ fn executes_memory_arithmetic_program() {
 
     assert_eq!(emulator.bus().read_byte(0xC123), 0x0F);
 }
+#[test]
+fn executes_multi_byte_addition() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x21, 0xFF, 0x12, // LD HL, $12FF
+        0x11, 0x01, 0x00, // LD DE, $0001
+        0x7D, // LD A, L
+        0x83, // ADD A, E
+        0x6F, // LD L, A
+        0x7C, // LD A, H
+        0x8A, // ADC A, D
+        0x67, // LD H, A
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(8);
+
+    assert_eq!(result.instructions, 8);
+    assert_eq!(result.cycles, 48);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    let registers = &emulator.cpu().registers;
+
+    assert_eq!(registers.hl(), 0x1300);
+    assert_eq!(registers.de(), 0x0001);
+    assert_eq!(registers.a, 0x13);
+    assert_eq!(registers.f(), 0x00);
+    assert_eq!(registers.pc, 0x010C);
+}
+#[test]
+fn executes_multi_byte_subtraction() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x21, 0x00, 0x13, // LD HL, $1300
+        0x11, 0x01, 0x00, // LD DE, $0001
+        0x7D, // LD A, L
+        0x93, // SUB E
+        0x6F, // LD L, A
+        0x7C, // LD A, H
+        0x9A, // SBC A, D
+        0x67, // LD H, A
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(8);
+
+    assert_eq!(result.instructions, 8);
+    assert_eq!(result.cycles, 48);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    let registers = &emulator.cpu().registers;
+
+    assert_eq!(registers.hl(), 0x12FF);
+    assert_eq!(registers.de(), 0x0001);
+    assert_eq!(registers.a, 0x12);
+    assert_eq!(registers.f(), 0x40);
+    assert_eq!(registers.pc, 0x010C);
+}
+#[test]
+fn executes_logical_operations_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x3E, 0xAC, // LD A, $AC
+        0xE6, 0xCA, // AND $CA
+        0xEE, 0xFF, // XOR $FF
+        0xF6, 0x80, // OR $80
+        0xFE, 0xF7, // CP $F7
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(5);
+
+    assert_eq!(result.instructions, 5);
+    assert_eq!(result.cycles, 40);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    let registers = &emulator.cpu().registers;
+
+    assert_eq!(registers.a, 0xF7);
+    assert_eq!(registers.f(), 0xC0);
+    assert_eq!(registers.pc, 0x010A);
+}
+#[test]
+fn executes_cgb_startup_comparison() {
+    let mut rom = vec![0; 32 * 1024];
+
+    // Cartridge entry point.
+    rom[0x0100] = 0x00;
+    rom[0x0101] = 0xC3;
+    rom[0x0102] = 0x6E;
+    rom[0x0103] = 0x01;
+
+    // CP $11
+    rom[0x016E] = 0xFE;
+    rom[0x016F] = 0x11;
+
+    // JR Z, +3 (not implemented yet).
+    rom[0x0170] = 0x28;
+    rom[0x0171] = 0x03;
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(100);
+
+    assert_eq!(result.instructions, 3);
+    assert_eq!(result.cycles, 28);
+
+    assert_eq!(
+        result.stop_reason,
+        StopReason::CpuError(CpuError::UnsupportedOpcode {
+            opcode: 0x28,
+            address: 0x0170,
+        })
+    );
+
+    let registers = &emulator.cpu().registers;
+
+    assert_eq!(registers.a, 0x11);
+    assert_eq!(registers.f(), 0xC0);
+    assert_eq!(registers.pc, 0x0170);
+}

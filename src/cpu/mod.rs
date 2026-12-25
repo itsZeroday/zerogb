@@ -10,7 +10,9 @@ use crate::bus::Bus;
 use crate::model::Model;
 
 use error::CpuError;
-use instructions::{HighAddress, IndirectAddress, Instruction, Operand8};
+use instructions::{
+    Arithmetic8, ArithmeticSource, HighAddress, IndirectAddress, Instruction, Operand8,
+};
 use registers::Registers;
 #[derive(Debug, Default)]
 pub struct Cpu {
@@ -144,6 +146,24 @@ impl Cpu {
         match operand {
             Operand8::Register(_) => 4,
             Operand8::MemoryHl => 12,
+        }
+    }
+
+    /// Reads an arithmetic operand and determines timing.
+    fn arithmetic_source(&mut self, bus: &Bus, source: ArithmeticSource) -> (u8, u32) {
+        match source {
+            ArithmeticSource::Immediate => (self.fetch_byte(bus), 8),
+
+            ArithmeticSource::Operand(operand) => {
+                let value = self.read_operand8(bus, operand);
+
+                let cycles = match operand {
+                    Operand8::Register(_) => 4,
+                    Operand8::MemoryHl => 8,
+                };
+
+                (value, cycles)
+            }
         }
     }
     /// Fetches, decodes, and executes one instruction.
@@ -290,6 +310,44 @@ impl Cpu {
 
                 Self::operand8_modify_cycles(operand)
             }
+            Instruction::Arithmetic8 { operation, source } => {
+                let (value, cycles) = self.arithmetic_source(bus, source);
+
+                let accumulator = self.registers.a;
+
+                let result = match operation {
+                    Arithmetic8::Add => alu::add8(&mut self.registers, accumulator, value, false),
+
+                    Arithmetic8::AddCarry => {
+                        alu::add8(&mut self.registers, accumulator, value, true)
+                    }
+
+                    Arithmetic8::Subtract => {
+                        alu::subtract8(&mut self.registers, accumulator, value, false)
+                    }
+
+                    Arithmetic8::SubtractCarry => {
+                        alu::subtract8(&mut self.registers, accumulator, value, true)
+                    }
+
+                    Arithmetic8::And => alu::and8(&mut self.registers, accumulator, value),
+
+                    Arithmetic8::Xor => alu::xor8(&mut self.registers, accumulator, value),
+
+                    Arithmetic8::Or => alu::or8(&mut self.registers, accumulator, value),
+
+                    Arithmetic8::Compare => {
+                        alu::compare8(&mut self.registers, accumulator, value);
+
+                        accumulator
+                    }
+                };
+
+                self.registers.a = result;
+
+                cycles
+            }
+
             Instruction::JumpAbsolute => {
                 let destination = self.fetch_word(bus);
 
@@ -1375,6 +1433,365 @@ mod tests {
         assert_eq!(cpu.step(&mut bus), Ok(4));
 
         assert_eq!(cpu.registers.a, 0x41);
+        assert_eq!(cpu.registers.bc(), 0x1234);
+        assert_eq!(cpu.registers.de(), 0x5678);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+    }
+    #[test]
+    fn executes_all_register_and_memory_arithmetic() {
+        let operations = [
+            (0x80, false, false),
+            (0x88, false, true),
+            (0x90, true, false),
+            (0x98, true, true),
+        ];
+
+        let operands = [
+            Operand8::Register(Register8::B),
+            Operand8::Register(Register8::C),
+            Operand8::Register(Register8::D),
+            Operand8::Register(Register8::E),
+            Operand8::Register(Register8::H),
+            Operand8::Register(Register8::L),
+            Operand8::MemoryHl,
+            Operand8::Register(Register8::A),
+        ];
+
+        for (base, subtract, with_carry) in operations {
+            for (index, operand) in operands.into_iter().enumerate() {
+                let mut bus = create_test_bus();
+                let mut cpu = Cpu::new();
+
+                cpu.registers.pc = 0xC000;
+                cpu.registers.a = 0x20;
+                cpu.registers.set_hl(0xC123);
+                cpu.registers.set_f(0x10);
+
+                let value = if operand == Operand8::Register(Register8::A) {
+                    0x20
+                } else {
+                    0x0F
+                };
+
+                cpu.write_operand8(&mut bus, operand, value);
+
+                let original_hl = cpu.registers.hl();
+
+                bus.write_byte(0xC000, base + index as u8);
+
+                let carry = i32::from(with_carry);
+
+                let expected = if subtract {
+                    0x20 - i32::from(value) - carry
+                } else {
+                    0x20 + i32::from(value) + carry
+                };
+
+                let expected_result = expected.rem_euclid(256) as u8;
+
+                let expected_half = if subtract {
+                    i32::from(value & 0x0F) + carry > 0
+                } else {
+                    i32::from(value & 0x0F) + carry > 15
+                };
+
+                let expected_carry = if subtract {
+                    expected < 0
+                } else {
+                    expected > 255
+                };
+
+                let cycles = if operand == Operand8::MemoryHl { 8 } else { 4 };
+
+                assert_eq!(cpu.step(&mut bus), Ok(cycles));
+
+                assert_eq!(cpu.registers.a, expected_result);
+
+                assert_eq!(cpu.registers.flag(Flag::Zero), expected_result == 0);
+
+                assert_eq!(cpu.registers.flag(Flag::Subtract), subtract);
+
+                assert_eq!(cpu.registers.flag(Flag::HalfCarry), expected_half);
+
+                assert_eq!(cpu.registers.flag(Flag::Carry), expected_carry);
+
+                assert_eq!(cpu.registers.hl(), original_hl);
+
+                assert_eq!(cpu.registers.pc, 0xC001);
+
+                assert_eq!(cpu.total_cycles(), u64::from(cycles));
+
+                if operand != Operand8::Register(Register8::A) {
+                    assert_eq!(cpu.read_operand8(&bus, operand), value);
+                }
+            }
+        }
+    }
+    #[test]
+    fn executes_all_immediate_arithmetic() {
+        let cases = [
+            (0xC6, 0xFF, 0x01, 0x00, 0xB0),
+            (0xCE, 0xFF, 0x00, 0x00, 0xB0),
+            (0xD6, 0x00, 0x01, 0xFF, 0x70),
+            (0xDE, 0x00, 0x00, 0xFF, 0x70),
+        ];
+
+        for (opcode, initial, operand, result, flags) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.a = initial;
+            cpu.registers.set_f(0x10);
+
+            bus.write_byte(0xC000, opcode);
+            bus.write_byte(0xC001, operand);
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+
+            assert_eq!(cpu.registers.a, result);
+            assert_eq!(cpu.registers.f(), flags);
+            assert_eq!(cpu.registers.pc, 0xC002);
+            assert_eq!(cpu.total_cycles(), 8);
+        }
+    }
+    #[test]
+    fn adc_uses_carry_from_previous_instruction() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0xFF;
+
+        bus.write_byte(0xC000, 0xC6);
+        bus.write_byte(0xC001, 0x01);
+
+        bus.write_byte(0xC002, 0xCE);
+        bus.write_byte(0xC003, 0x00);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0x00);
+        assert!(cpu.registers.flag(Flag::Carry));
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0x01);
+        assert_eq!(cpu.registers.f(), 0x00);
+        assert_eq!(cpu.total_cycles(), 16);
+    }
+
+    #[test]
+    fn sbc_uses_borrow_from_previous_instruction() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0x00;
+
+        bus.write_byte(0xC000, 0xD6);
+        bus.write_byte(0xC001, 0x01);
+
+        bus.write_byte(0xC002, 0xDE);
+        bus.write_byte(0xC003, 0x00);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0xFF);
+        assert!(cpu.registers.flag(Flag::Carry));
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0xFE);
+        assert_eq!(cpu.registers.f(), 0x40);
+        assert_eq!(cpu.total_cycles(), 16);
+    }
+    #[test]
+    fn arithmetic_preserves_source_memory() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0x10;
+        cpu.registers.set_hl(0xC123);
+
+        // ADD A, (HL)
+        bus.write_byte(0xC000, 0x86);
+        bus.write_byte(0xC123, 0x20);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0x30);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(bus.read_byte(0xC123), 0x20);
+    }
+
+    #[test]
+    fn arithmetic_preserves_unrelated_registers() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0x10;
+        cpu.registers.set_bc(0x1234);
+        cpu.registers.set_de(0x5678);
+        cpu.registers.set_hl(0xC123);
+        cpu.registers.sp = 0xFFFE;
+
+        // ADD A, $01
+        bus.write_byte(0xC000, 0xC6);
+        bus.write_byte(0xC001, 0x01);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0x11);
+        assert_eq!(cpu.registers.bc(), 0x1234);
+        assert_eq!(cpu.registers.de(), 0x5678);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+    }
+    #[test]
+    fn executes_all_register_and_memory_logical_operations() {
+        let operands = [
+            Operand8::Register(Register8::B),
+            Operand8::Register(Register8::C),
+            Operand8::Register(Register8::D),
+            Operand8::Register(Register8::E),
+            Operand8::Register(Register8::H),
+            Operand8::Register(Register8::L),
+            Operand8::MemoryHl,
+            Operand8::Register(Register8::A),
+        ];
+
+        for base in [0xA0, 0xA8, 0xB0, 0xB8] {
+            for (index, operand) in operands.into_iter().enumerate() {
+                let mut bus = create_test_bus();
+                let mut cpu = Cpu::new();
+
+                cpu.registers.pc = 0xC000;
+                cpu.registers.a = 0xAC;
+                cpu.registers.set_hl(0xC123);
+                cpu.registers.set_f(0xF0);
+
+                let value = if operand == Operand8::Register(Register8::A) {
+                    0xAC
+                } else {
+                    0xCA
+                };
+
+                cpu.write_operand8(&mut bus, operand, value);
+
+                let original_hl = cpu.registers.hl();
+
+                bus.write_byte(0xC000, base + index as u8);
+
+                let (expected, flags) = match base {
+                    0xA0 => {
+                        let result = 0xAC & value;
+                        let flags = if result == 0 { 0xA0 } else { 0x20 };
+
+                        (result, flags)
+                    }
+
+                    0xA8 => {
+                        let result = 0xAC ^ value;
+                        let flags = if result == 0 { 0x80 } else { 0x00 };
+
+                        (result, flags)
+                    }
+
+                    0xB0 => (0xAC | value, 0x00),
+
+                    0xB8 => {
+                        let flags = if value == 0xAC { 0xC0 } else { 0x50 };
+
+                        (0xAC, flags)
+                    }
+
+                    _ => unreachable!(),
+                };
+
+                let cycles = if operand == Operand8::MemoryHl { 8 } else { 4 };
+
+                assert_eq!(cpu.step(&mut bus), Ok(cycles));
+                assert_eq!(cpu.registers.a, expected);
+                assert_eq!(cpu.registers.f(), flags);
+                assert_eq!(cpu.registers.hl(), original_hl);
+                assert_eq!(cpu.registers.pc, 0xC001);
+                assert_eq!(cpu.total_cycles(), u64::from(cycles));
+
+                if operand != Operand8::Register(Register8::A) {
+                    assert_eq!(cpu.read_operand8(&bus, operand), value);
+                }
+            }
+        }
+    }
+    #[test]
+    fn executes_all_immediate_logical_operations() {
+        let cases = [
+            (0xE6, 0xAC, 0xCA, 0x88, 0x20),
+            (0xEE, 0xAC, 0xCA, 0x66, 0x00),
+            (0xF6, 0xAC, 0xCA, 0xEE, 0x00),
+            (0xFE, 0x11, 0x11, 0x11, 0xC0),
+        ];
+
+        for (opcode, initial, operand, result, flags) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.a = initial;
+            cpu.registers.set_f(0xF0);
+
+            bus.write_byte(0xC000, opcode);
+            bus.write_byte(0xC001, operand);
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+            assert_eq!(cpu.registers.a, result);
+            assert_eq!(cpu.registers.f(), flags);
+            assert_eq!(cpu.registers.pc, 0xC002);
+            assert_eq!(cpu.total_cycles(), 8);
+        }
+    }
+    #[test]
+    fn xor_accumulator_clears_accumulator_and_flags() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0xFF;
+        cpu.registers.set_f(0xF0);
+
+        // XOR A
+        bus.write_byte(0xC000, 0xAF);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(cpu.registers.a, 0x00);
+        assert_eq!(cpu.registers.f(), 0x80);
+        assert_eq!(cpu.registers.pc, 0xC001);
+    }
+    #[test]
+    fn comparison_preserves_unrelated_registers() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0x11;
+        cpu.registers.set_bc(0x1234);
+        cpu.registers.set_de(0x5678);
+        cpu.registers.set_hl(0xC123);
+        cpu.registers.sp = 0xFFFE;
+
+        // CP $11
+        bus.write_byte(0xC000, 0xFE);
+        bus.write_byte(0xC001, 0x11);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0x11);
+        assert_eq!(cpu.registers.f(), 0xC0);
         assert_eq!(cpu.registers.bc(), 0x1234);
         assert_eq!(cpu.registers.de(), 0x5678);
         assert_eq!(cpu.registers.hl(), 0xC123);

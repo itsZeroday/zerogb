@@ -23,6 +23,69 @@ pub(super) fn decrement8(registers: &mut Registers, value: u8) -> u8 {
 
     result
 }
+
+/// Adds two 8-bit values with an optional carry input.
+pub(super) fn add8(registers: &mut Registers, lhs: u8, rhs: u8, with_carry: bool) -> u8 {
+    let carry = u16::from(with_carry && registers.flag(Flag::Carry));
+
+    let sum = u16::from(lhs) + u16::from(rhs) + carry;
+
+    let result = sum as u8;
+
+    let half_carry = u16::from(lhs & 0x0F) + u16::from(rhs & 0x0F) + carry > 0x0F;
+
+    registers.set_flags(result == 0, false, half_carry, sum > 0xFF);
+
+    result
+}
+
+/// Subtracts two 8-bit values with an optional borrow.
+pub(super) fn subtract8(registers: &mut Registers, lhs: u8, rhs: u8, with_carry: bool) -> u8 {
+    let carry = u16::from(with_carry && registers.flag(Flag::Carry));
+
+    let subtrahend = u16::from(rhs) + carry;
+
+    let result = lhs.wrapping_sub(rhs).wrapping_sub(carry as u8);
+
+    let half_carry = u16::from(lhs & 0x0F) < u16::from(rhs & 0x0F) + carry;
+
+    registers.set_flags(result == 0, true, half_carry, u16::from(lhs) < subtrahend);
+
+    result
+}
+
+/// Performs a bitwise AND and updates CPU flags.
+pub(super) fn and8(registers: &mut Registers, lhs: u8, rhs: u8) -> u8 {
+    let result = lhs & rhs;
+
+    registers.set_flags(result == 0, false, true, false);
+
+    result
+}
+
+/// Performs a bitwise XOR and updates CPU flags.
+pub(super) fn xor8(registers: &mut Registers, lhs: u8, rhs: u8) -> u8 {
+    let result = lhs ^ rhs;
+
+    registers.set_flags(result == 0, false, false, false);
+
+    result
+}
+
+/// Performs a bitwise OR and updates CPU flags.
+pub(super) fn or8(registers: &mut Registers, lhs: u8, rhs: u8) -> u8 {
+    let result = lhs | rhs;
+
+    registers.set_flags(result == 0, false, false, false);
+
+    result
+}
+
+/// Compares two values without modifying either operand.
+pub(super) fn compare8(registers: &mut Registers, lhs: u8, rhs: u8) {
+    subtract8(registers, lhs, rhs, false);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +230,331 @@ mod tests {
                 assert_eq!(registers.flag(Flag::HalfCarry), value % 16 == 0);
 
                 assert_eq!(registers.flag(Flag::Carry), carry);
+            }
+        }
+    }
+    #[test]
+    fn adds_normal_values() {
+        let mut registers = Registers::new();
+
+        let result = add8(&mut registers, 0x12, 0x34, false);
+
+        assert_eq!(result, 0x46);
+        assert_eq!(registers.f(), 0x00);
+    }
+
+    #[test]
+    fn addition_detects_half_carry() {
+        let mut registers = Registers::new();
+
+        let result = add8(&mut registers, 0x0F, 0x01, false);
+
+        assert_eq!(result, 0x10);
+        assert_eq!(registers.f(), 0x20);
+    }
+
+    #[test]
+    fn addition_detects_overflow() {
+        let mut registers = Registers::new();
+
+        let result = add8(&mut registers, 0xFF, 0x01, false);
+
+        assert_eq!(result, 0x00);
+        assert_eq!(registers.f(), 0xB0);
+    }
+
+    #[test]
+    fn addition_ignores_initial_carry() {
+        let mut registers = Registers::new();
+        registers.set_f(0xF0);
+
+        let result = add8(&mut registers, 0x01, 0x01, false);
+
+        assert_eq!(result, 0x02);
+        assert_eq!(registers.f(), 0x00);
+    }
+
+    #[test]
+    fn adc_includes_initial_carry() {
+        let mut registers = Registers::new();
+        registers.set_flag(Flag::Carry, true);
+
+        let result = add8(&mut registers, 0xFF, 0x00, true);
+
+        assert_eq!(result, 0x00);
+        assert_eq!(registers.f(), 0xB0);
+    }
+
+    #[test]
+    fn subtracts_normal_values() {
+        let mut registers = Registers::new();
+
+        let result = subtract8(&mut registers, 0x46, 0x34, false);
+
+        assert_eq!(result, 0x12);
+        assert_eq!(registers.f(), 0x40);
+    }
+
+    #[test]
+    fn subtraction_detects_half_borrow() {
+        let mut registers = Registers::new();
+
+        let result = subtract8(&mut registers, 0x10, 0x01, false);
+
+        assert_eq!(result, 0x0F);
+        assert_eq!(registers.f(), 0x60);
+    }
+
+    #[test]
+    fn subtraction_detects_underflow() {
+        let mut registers = Registers::new();
+
+        let result = subtract8(&mut registers, 0x00, 0x01, false);
+
+        assert_eq!(result, 0xFF);
+        assert_eq!(registers.f(), 0x70);
+    }
+
+    #[test]
+    fn subtraction_ignores_initial_carry() {
+        let mut registers = Registers::new();
+        registers.set_f(0xF0);
+
+        let result = subtract8(&mut registers, 0x01, 0x01, false);
+
+        assert_eq!(result, 0x00);
+        assert_eq!(registers.f(), 0xC0);
+    }
+
+    #[test]
+    fn sbc_includes_initial_carry() {
+        let mut registers = Registers::new();
+        registers.set_flag(Flag::Carry, true);
+
+        let result = subtract8(&mut registers, 0xFF, 0xFF, true);
+
+        assert_eq!(result, 0xFF);
+        assert_eq!(registers.f(), 0x70);
+    }
+    #[test]
+    fn addition_is_correct_for_every_input() {
+        let mut registers = Registers::new();
+
+        for lhs in 0u8..=u8::MAX {
+            for rhs in 0u8..=u8::MAX {
+                for initial_carry in [false, true] {
+                    for with_carry in [false, true] {
+                        registers.set_flags(true, true, true, initial_carry);
+
+                        let carry = i32::from(initial_carry && with_carry);
+
+                        let expected = i32::from(lhs) + i32::from(rhs) + carry;
+
+                        let expected_result = expected.rem_euclid(256) as u8;
+
+                        let expected_half = i32::from(lhs % 16) + i32::from(rhs % 16) + carry >= 16;
+
+                        let result = add8(&mut registers, lhs, rhs, with_carry);
+
+                        assert_eq!(result, expected_result);
+
+                        assert_eq!(registers.flag(Flag::Zero), expected_result == 0);
+
+                        assert!(!registers.flag(Flag::Subtract));
+
+                        assert_eq!(registers.flag(Flag::HalfCarry), expected_half);
+
+                        assert_eq!(registers.flag(Flag::Carry), expected >= 256);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn subtraction_is_correct_for_every_input() {
+        let mut registers = Registers::new();
+
+        for lhs in 0u8..=u8::MAX {
+            for rhs in 0u8..=u8::MAX {
+                for initial_carry in [false, true] {
+                    for with_carry in [false, true] {
+                        registers.set_flags(true, false, true, initial_carry);
+
+                        let carry = i32::from(initial_carry && with_carry);
+
+                        let expected = i32::from(lhs) - i32::from(rhs) - carry;
+
+                        let expected_result = expected.rem_euclid(256) as u8;
+
+                        let expected_half = i32::from(lhs % 16) - i32::from(rhs % 16) - carry < 0;
+
+                        let result = subtract8(&mut registers, lhs, rhs, with_carry);
+
+                        assert_eq!(result, expected_result);
+
+                        assert_eq!(registers.flag(Flag::Zero), expected_result == 0);
+
+                        assert!(registers.flag(Flag::Subtract));
+
+                        assert_eq!(registers.flag(Flag::HalfCarry), expected_half);
+
+                        assert_eq!(registers.flag(Flag::Carry), expected < 0);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn and_masks_bits() {
+        let mut registers = Registers::new();
+        registers.set_f(0xF0);
+
+        let result = and8(&mut registers, 0xAC, 0xCA);
+
+        assert_eq!(result, 0x88);
+        assert_eq!(registers.f(), 0x20);
+    }
+
+    #[test]
+    fn and_sets_zero_and_half_carry() {
+        let mut registers = Registers::new();
+
+        let result = and8(&mut registers, 0xF0, 0x0F);
+
+        assert_eq!(result, 0x00);
+        assert_eq!(registers.f(), 0xA0);
+    }
+
+    #[test]
+    fn xor_toggles_bits() {
+        let mut registers = Registers::new();
+        registers.set_f(0xF0);
+
+        let result = xor8(&mut registers, 0xAC, 0xCA);
+
+        assert_eq!(result, 0x66);
+        assert_eq!(registers.f(), 0x00);
+    }
+
+    #[test]
+    fn xor_identical_values_produces_zero() {
+        let mut registers = Registers::new();
+
+        let result = xor8(&mut registers, 0xFF, 0xFF);
+
+        assert_eq!(result, 0x00);
+        assert_eq!(registers.f(), 0x80);
+    }
+
+    #[test]
+    fn or_combines_bits() {
+        let mut registers = Registers::new();
+        registers.set_f(0xF0);
+
+        let result = or8(&mut registers, 0xAC, 0xCA);
+
+        assert_eq!(result, 0xEE);
+        assert_eq!(registers.f(), 0x00);
+    }
+
+    #[test]
+    fn or_sets_zero_flag() {
+        let mut registers = Registers::new();
+
+        let result = or8(&mut registers, 0x00, 0x00);
+
+        assert_eq!(result, 0x00);
+        assert_eq!(registers.f(), 0x80);
+    }
+
+    #[test]
+    fn compares_equal_values() {
+        let mut registers = Registers::new();
+        registers.a = 0x11;
+        registers.set_f(0xF0);
+
+        compare8(&mut registers, 0x11, 0x11);
+
+        assert_eq!(registers.a, 0x11);
+        assert_eq!(registers.f(), 0xC0);
+    }
+
+    #[test]
+    fn compares_greater_value() {
+        let mut registers = Registers::new();
+        registers.a = 0x20;
+
+        compare8(&mut registers, 0x20, 0x10);
+
+        assert_eq!(registers.a, 0x20);
+        assert_eq!(registers.f(), 0x40);
+    }
+
+    #[test]
+    fn compares_lesser_value() {
+        let mut registers = Registers::new();
+        registers.a = 0x00;
+
+        compare8(&mut registers, 0x00, 0x01);
+
+        assert_eq!(registers.a, 0x00);
+        assert_eq!(registers.f(), 0x70);
+    }
+    #[test]
+    fn logical_operations_are_correct_for_every_input() {
+        let mut registers = Registers::new();
+
+        for lhs in 0u8..=u8::MAX {
+            for rhs in 0u8..=u8::MAX {
+                registers.set_f(0xF0);
+
+                let result = and8(&mut registers, lhs, rhs);
+                let expected = lhs & rhs;
+
+                assert_eq!(result, expected);
+                assert_eq!(registers.f(), if expected == 0 { 0xA0 } else { 0x20 });
+
+                registers.set_f(0xF0);
+
+                let result = xor8(&mut registers, lhs, rhs);
+                let expected = lhs ^ rhs;
+
+                assert_eq!(result, expected);
+                assert_eq!(registers.f(), if expected == 0 { 0x80 } else { 0x00 });
+
+                registers.set_f(0xF0);
+
+                let result = or8(&mut registers, lhs, rhs);
+                let expected = lhs | rhs;
+
+                assert_eq!(result, expected);
+                assert_eq!(registers.f(), if expected == 0 { 0x80 } else { 0x00 });
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_is_correct_for_every_input() {
+        let mut registers = Registers::new();
+
+        for lhs in 0u8..=u8::MAX {
+            for rhs in 0u8..=u8::MAX {
+                for carry in [false, true] {
+                    registers.a = lhs;
+                    registers.set_flags(true, false, true, carry);
+
+                    compare8(&mut registers, lhs, rhs);
+
+                    assert_eq!(registers.a, lhs);
+
+                    assert_eq!(registers.flag(Flag::Zero), lhs == rhs);
+
+                    assert!(registers.flag(Flag::Subtract));
+
+                    assert_eq!(registers.flag(Flag::HalfCarry), lhs % 16 < rhs % 16);
+
+                    assert_eq!(registers.flag(Flag::Carry), lhs < rhs);
+                }
             }
         }
     }
