@@ -837,6 +837,8 @@ fn halted_cpu_does_not_count_idle_cycles_as_instructions() {
     assert_eq!(emulator.cpu().state(), CpuState::Halted);
     assert_eq!(emulator.cpu().registers.pc, 0x0101);
     assert_eq!(emulator.cpu().total_cycles(), 20);
+    assert_eq!(emulator.bus().clock().total_dots(), 20);
+    assert_eq!(emulator.bus().clock().total_machine_cycles(), 5);
 }
 #[test]
 fn stopped_cpu_does_not_advance_time_or_instructions() {
@@ -861,6 +863,8 @@ fn stopped_cpu_does_not_advance_time_or_instructions() {
     assert_eq!(emulator.cpu().state(), CpuState::Stopped);
     assert_eq!(emulator.cpu().registers.pc, 0x0102);
     assert_eq!(emulator.cpu().total_cycles(), 4);
+    assert_eq!(emulator.bus().clock().total_dots(), 4);
+    assert_eq!(emulator.bus().clock().total_machine_cycles(), 1);
 }
 
 #[test]
@@ -909,6 +913,8 @@ fn executes_interrupt_and_returns_to_main_program() {
 
     assert_eq!(emulator.bus().read_word(0xCFFE), 0x010C);
     assert_eq!(emulator.cpu().total_cycles(), 96);
+    assert_eq!(emulator.bus().clock().total_dots(), 96);
+    assert_eq!(emulator.bus().clock().total_machine_cycles(), 24);
 }
 #[test]
 fn executes_cb_rotation_shift_and_bit_program() {
@@ -953,4 +959,53 @@ fn executes_cb_rotation_shift_and_bit_program() {
     assert_eq!(emulator.cpu().registers.sp, 0xFFFE);
 
     assert_eq!(emulator.cpu().total_cycles(), 108);
+}
+#[test]
+fn hardware_clock_persists_across_execution_runs() {
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+
+    let program = [
+        0x00, // NOP
+        0x06, 0x42, // LD B, $42
+        0x00, // NOP
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    assert_eq!(emulator.bus().clock().total_dots(), 0);
+
+    // Execute NOP using the single-step interface.
+    assert_eq!(emulator.step(), Ok(4));
+    assert_eq!(emulator.bus().clock().total_dots(), 4);
+
+    // Execute LD B, $42 using the bounded run interface.
+    let result = emulator.run(1);
+
+    assert_eq!(result.instructions, 1);
+    assert_eq!(result.cycles, 8);
+
+    assert_eq!(emulator.cpu().registers.b, 0x42);
+    assert_eq!(emulator.bus().clock().total_dots(), 12);
+
+    // Execute the final NOP.
+    let result = emulator.run(1);
+
+    assert_eq!(result.instructions, 1);
+    assert_eq!(result.cycles, 4);
+
+    assert_eq!(emulator.cpu().registers.pc, 0x0104);
+
+    assert_eq!(emulator.cpu().total_cycles(), 16);
+    assert_eq!(emulator.bus().clock().total_cpu_t_cycles(), 16);
+    assert_eq!(emulator.bus().clock().total_machine_cycles(), 4);
+    assert_eq!(emulator.bus().clock().total_dots(), 16);
 }

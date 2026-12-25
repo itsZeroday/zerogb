@@ -2,6 +2,7 @@
 
 pub mod bus;
 pub mod cartridge;
+pub mod clock;
 pub mod cpu;
 pub mod emulator;
 pub mod model;

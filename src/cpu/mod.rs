@@ -334,7 +334,17 @@ impl Cpu {
 
     /// Advances the CPU by one instruction, interrupt,
     /// or idle event.
+    /// Advances the CPU and synchronizes elapsed hardware time.
     pub fn step_event(&mut self, bus: &mut Bus) -> Result<CpuStep, CpuError> {
+        let step = self.execute_step_event(bus)?;
+
+        bus.advance_cpu_cycles(step.cycles);
+
+        Ok(step)
+    }
+
+    /// Executes one CPU instruction, interrupt, or idle event.
+    fn execute_step_event(&mut self, bus: &mut Bus) -> Result<CpuStep, CpuError> {
         // STOP suspends the CPU clock.
         if self.state == CpuState::Stopped {
             return Ok(CpuStep {
@@ -3608,6 +3618,116 @@ mod tests {
         assert_eq!(cpu.registers.pc, 0xC002);
         assert!(!cpu.halt_bug);
         assert_eq!(cpu.total_cycles(), 12);
+    }
+    #[test]
+    fn hardware_clock_tracks_instructions_and_interrupts() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0xFB, 0x00, 0x00]);
+
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        // EI
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert_eq!(bus.clock().total_dots(), 4);
+
+        // NOP
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 4);
+        assert_eq!(bus.clock().total_dots(), 8);
+
+        // Service VBlank interrupt.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Interrupt);
+        assert_eq!(step.cycles, 20);
+
+        assert_eq!(cpu.total_cycles(), 28);
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 28);
+        assert_eq!(bus.clock().total_machine_cycles(), 7);
+        assert_eq!(bus.clock().total_dots(), 28);
+    }
+    #[test]
+    fn hardware_clock_advances_during_halt_idle() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0x76, 0x00]);
+
+        // Execute HALT.
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert_eq!(bus.clock().total_dots(), 4);
+
+        // CPU is idle, but hardware time continues.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::HaltIdle);
+        assert_eq!(step.cycles, 4);
+        assert_eq!(bus.clock().total_dots(), 8);
+
+        // Request an interrupt to wake the CPU.
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        // Resume and execute NOP.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 4);
+
+        assert_eq!(cpu.total_cycles(), 12);
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 12);
+        assert_eq!(bus.clock().total_dots(), 12);
+    }
+    #[test]
+    fn hardware_clock_does_not_advance_during_stop_idle() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0x10, 0x00, 0x00]);
+
+        // Execute STOP.
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(bus.clock().total_dots(), 4);
+
+        for _ in 0..3 {
+            let step = cpu.step_event(&mut bus).unwrap();
+
+            assert_eq!(step.kind, super::StepKind::StopIdle);
+            assert_eq!(step.cycles, 0);
+
+            assert_eq!(bus.clock().total_dots(), 4);
+        }
+
+        // Explicitly wake the CPU.
+        cpu.wake_from_stop();
+
+        // Execute NOP.
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(cpu.total_cycles(), 8);
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 8);
+        assert_eq!(bus.clock().total_dots(), 8);
+    }
+    #[test]
+    fn hardware_clock_does_not_advance_on_cpu_error() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0x00, 0xD3]);
+
+        // Execute one valid NOP.
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(bus.clock().total_dots(), 4);
+
+        // Encounter an undefined opcode.
+        assert_eq!(
+            cpu.step(&mut bus),
+            Err(CpuError::UnsupportedOpcode {
+                opcode: 0xD3,
+                address: 0xC001,
+            })
+        );
+
+        // Neither CPU nor hardware time advances.
+        assert_eq!(cpu.registers.pc, 0xC001);
+        assert_eq!(cpu.total_cycles(), 4);
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 4);
+        assert_eq!(bus.clock().total_dots(), 4);
     }
 }
 #[cfg(test)]

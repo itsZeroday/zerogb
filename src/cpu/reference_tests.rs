@@ -155,6 +155,33 @@ fn validate_reference_case(bus: &mut Bus, case: &ReferenceCase) -> Result<(), St
         errors.push(format!("Unexpected CPU step kind: {:?}", step.kind));
     }
 
+    // Verify independent hardware clock synchronization.
+    let clock = bus.clock();
+
+    if clock.total_cpu_t_cycles() != u64::from(expected_cycles) {
+        errors.push(format!(
+            "Hardware CPU cycles: expected {expected_cycles}, got {}",
+            clock.total_cpu_t_cycles()
+        ));
+    }
+
+    let expected_machine_cycles = case.cycles.len() as u64;
+
+    if clock.total_machine_cycles() != expected_machine_cycles {
+        errors.push(format!(
+            "Hardware machine cycles: expected {expected_machine_cycles}, got {}",
+            clock.total_machine_cycles()
+        ));
+    }
+
+    // Reference tests currently execute at normal CPU speed.
+    if clock.total_dots() != u64::from(expected_cycles) {
+        errors.push(format!(
+            "Hardware dots: expected {expected_cycles}, got {}",
+            clock.total_dots()
+        ));
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {

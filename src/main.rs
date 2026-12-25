@@ -111,6 +111,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("Instructions Executed: {}", result.instructions);
     println!("Run Cycles:            {}", result.cycles);
     println!("Total CPU Cycles:      {}", emulator.cpu().total_cycles());
+    println!(
+        "Hardware Dots:        {}",
+        emulator.bus().clock().total_dots()
+    );
+
+    println!(
+        "CPU Machine Cycles:   {}",
+        emulator.bus().clock().total_machine_cycles()
+    );
 
     let registers = &emulator.cpu().registers;
 

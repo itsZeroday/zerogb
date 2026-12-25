@@ -1,4 +1,5 @@
 use crate::cartridge::Cartridge;
+use crate::clock::{CpuSpeed, HardwareClock};
 
 const WRAM_SIZE: usize = 8 * 1024;
 const HRAM_SIZE: usize = 0x7F;
@@ -12,6 +13,8 @@ pub struct Bus {
     hram: [u8; HRAM_SIZE],
     interrupt_enable: u8,
     interrupt_flags: u8,
+    clock: HardwareClock,
+
     #[cfg(test)]
     flat_test_memory: Option<Box<[u8]>>,
 }
@@ -25,18 +28,31 @@ impl Bus {
             hram: [0; HRAM_SIZE],
             interrupt_enable: 0,
             interrupt_flags: 0,
+            clock: HardwareClock::new(),
 
             #[cfg(test)]
             flat_test_memory: None,
         }
     }
 
+    /// Returns a read-only reference to the hardware clock.
+    pub fn clock(&self) -> &HardwareClock {
+        &self.clock
+    }
+
+    /// Advances hardware time by elapsed CPU T-cycles.
+    pub(crate) fn advance_cpu_cycles(&mut self, cycles: u32) {
+        self.clock.advance(cycles, CpuSpeed::Normal);
+    }
+
     /// Enables a flat 64 KiB address space for isolated CPU tests.
     ///
-    /// Existing flat memory is cleared when this method
-    /// is called again.
+    /// Existing flat memory and elapsed hardware time are reset
+    /// when this method is called again.
     #[cfg(test)]
     pub(crate) fn enable_flat_test_memory(&mut self) {
+        self.clock = HardwareClock::new();
+
         match &mut self.flat_test_memory {
             Some(memory) => memory.fill(0),
 
@@ -597,5 +613,26 @@ mod tests {
         for (address, _) in cases {
             assert_eq!(bus.read_byte(address), 0);
         }
+    }
+    #[test]
+    fn advances_hardware_clock_only_when_requested() {
+        let mut bus = create_test_bus();
+
+        assert_eq!(bus.clock().total_dots(), 0);
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 0);
+
+        // Ordinary memory inspection does not advance time.
+        bus.write_byte(0xC000, 0x42);
+        assert_eq!(bus.read_byte(0xC000), 0x42);
+
+        assert_eq!(bus.clock().total_dots(), 0);
+
+        // Explicit clock advancement.
+        bus.advance_cpu_cycles(4);
+        bus.advance_cpu_cycles(12);
+
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 16);
+        assert_eq!(bus.clock().total_machine_cycles(), 4);
+        assert_eq!(bus.clock().total_dots(), 16);
     }
 }
