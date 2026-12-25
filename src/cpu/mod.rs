@@ -335,10 +335,22 @@ impl Cpu {
     /// Advances the CPU by one instruction, interrupt,
     /// or idle event.
     /// Advances the CPU and synchronizes elapsed hardware time.
+    /// Executes one CPU event and advances connected hardware.
     pub fn step_event(&mut self, bus: &mut Bus) -> Result<CpuStep, CpuError> {
         let step = self.execute_step_event(bus)?;
 
+        // Advance hardware using the speed at which this
+        // instruction or event was executed.
         bus.advance_cpu_cycles(step.cycles);
+
+        // STOP may either suspend the CPU or perform
+        // a prepared CGB speed switch.
+        if step.kind == StepKind::Instruction
+            && self.state == CpuState::Stopped
+            && bus.complete_stop()
+        {
+            self.state = CpuState::Running;
+        }
 
         Ok(step)
     }

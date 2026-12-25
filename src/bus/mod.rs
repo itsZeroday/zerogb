@@ -1,17 +1,28 @@
 use crate::cartridge::Cartridge;
 use crate::clock::{CpuSpeed, HardwareClock};
+use crate::model::Model;
 use crate::ppu::Ppu;
+use crate::timer::Timer;
 
 const WRAM_SIZE: usize = 8 * 1024;
 const HRAM_SIZE: usize = 0x7F;
+
 const INTERRUPT_MASK: u8 = 0x1F;
+
 const VBLANK_INTERRUPT_MASK: u8 = 0x01;
 const STAT_INTERRUPT_MASK: u8 = 0x02;
+const TIMER_INTERRUPT_MASK: u8 = 0x04;
+
+const KEY1_ADDRESS: u16 = 0xFF4D;
+const KEY1_SPEED_MASK: u8 = 0x80;
+const KEY1_PREPARE_MASK: u8 = 0x01;
+const KEY1_UNUSED_MASK: u8 = 0x7E;
 
 /// Connects the Game Boy's hardware components.
 #[derive(Debug)]
 pub struct Bus {
     cartridge: Cartridge,
+
     wram: [u8; WRAM_SIZE],
     hram: [u8; HRAM_SIZE],
 
@@ -19,15 +30,29 @@ pub struct Bus {
     interrupt_flags: u8,
 
     clock: HardwareClock,
+
+    cpu_speed: CpuSpeed,
+    speed_switch_armed: bool,
+    cgb_features_enabled: bool,
+
     ppu: Ppu,
+    timer: Timer,
 
     #[cfg(test)]
     flat_test_memory: Option<Box<[u8]>>,
 }
 
 impl Bus {
-    /// Creates a memory bus containing a loaded cartridge.
+    /// Creates a CGB memory bus containing a loaded cartridge.
     pub fn new(cartridge: Cartridge) -> Self {
+        Self::with_model(cartridge, Model::Cgb)
+    }
+
+    /// Creates a memory bus for the selected hardware model.
+    pub fn with_model(cartridge: Cartridge, model: Model) -> Self {
+        let cgb_features_enabled =
+            matches!(model, Model::Cgb) && cartridge.rom()[0x0143] & 0x80 != 0;
+
         Self {
             cartridge,
             wram: [0; WRAM_SIZE],
@@ -37,7 +62,13 @@ impl Bus {
             interrupt_flags: 0,
 
             clock: HardwareClock::new(),
+
+            cpu_speed: CpuSpeed::Normal,
+            speed_switch_armed: false,
+            cgb_features_enabled,
+
             ppu: Ppu::post_boot(),
+            timer: Timer::new(model),
 
             #[cfg(test)]
             flat_test_memory: None,
@@ -48,13 +79,88 @@ impl Bus {
     pub fn clock(&self) -> &HardwareClock {
         &self.clock
     }
+
     /// Returns a read-only reference to the PPU.
     pub fn ppu(&self) -> &Ppu {
         &self.ppu
     }
+
+    /// Returns a read-only reference to the hardware timer.
+    pub fn timer(&self) -> &Timer {
+        &self.timer
+    }
+
+    /// Returns the current CPU clock speed.
+    pub fn cpu_speed(&self) -> CpuSpeed {
+        self.cpu_speed
+    }
+
+    /// Returns whether a CPU speed switch is armed.
+    pub fn speed_switch_armed(&self) -> bool {
+        self.speed_switch_armed
+    }
+
+    /// Returns whether CGB-specific hardware features are enabled.
+    pub fn cgb_features_enabled(&self) -> bool {
+        self.cgb_features_enabled
+    }
+
+    /// Reads the CGB speed-switching register.
+    fn read_key1(&self) -> u8 {
+        if !self.cgb_features_enabled {
+            return 0xFF;
+        }
+
+        let speed = match self.cpu_speed {
+            CpuSpeed::Normal => 0,
+            CpuSpeed::Double => KEY1_SPEED_MASK,
+        };
+
+        let armed = u8::from(self.speed_switch_armed);
+
+        KEY1_UNUSED_MASK | speed | armed
+    }
+
+    /// Writes the CGB speed-switching register.
+    fn write_key1(&mut self, value: u8) {
+        if !self.cgb_features_enabled {
+            return;
+        }
+
+        self.speed_switch_armed = value & KEY1_PREPARE_MASK != 0;
+    }
+
+    /// Applies hardware side effects of entering STOP.
+    ///
+    /// Returns true when STOP performs a CGB speed switch
+    /// instead of suspending CPU execution.
+    pub(crate) fn complete_stop(&mut self) -> bool {
+        // Preserve isolated CPU reference testing.
+        #[cfg(test)]
+        if self.flat_test_memory.is_some() {
+            return false;
+        }
+
+        // Reset the divider through the timer implementation.
+        self.write_byte(0xFF04, 0);
+
+        if !self.cgb_features_enabled || !self.speed_switch_armed {
+            return false;
+        }
+
+        self.cpu_speed = match self.cpu_speed {
+            CpuSpeed::Normal => CpuSpeed::Double,
+            CpuSpeed::Double => CpuSpeed::Normal,
+        };
+
+        self.speed_switch_armed = false;
+
+        true
+    }
+
     /// Advances hardware using elapsed CPU cycles.
     pub(crate) fn advance_cpu_cycles(&mut self, cycles: u32) {
-        let dots = self.clock.advance(cycles, CpuSpeed::Normal);
+        let dots = self.clock.advance(cycles, self.cpu_speed);
 
         // Preserve independent CPU test isolation.
         #[cfg(test)]
@@ -62,16 +168,25 @@ impl Bus {
             return;
         }
 
-        let events = self.ppu.advance(dots);
+        // The timer operates using CPU T-cycles.
+        let timer_interrupts = self.timer.advance(cycles);
 
-        if events.vblank_entries > 0 {
+        // The PPU operates using hardware dots.
+        let ppu_events = self.ppu.advance(dots);
+
+        if timer_interrupts > 0 {
+            self.request_interrupt(TIMER_INTERRUPT_MASK);
+        }
+
+        if ppu_events.vblank_entries > 0 {
             self.request_interrupt(VBLANK_INTERRUPT_MASK);
         }
 
-        if events.stat_interrupts > 0 {
+        if ppu_events.stat_interrupts > 0 {
             self.request_interrupt(STAT_INTERRUPT_MASK);
         }
     }
+
     /// Enables a flat 64 KiB address space for isolated CPU tests.
     ///
     /// Existing flat memory and elapsed hardware time are reset
@@ -79,6 +194,9 @@ impl Bus {
     #[cfg(test)]
     pub(crate) fn enable_flat_test_memory(&mut self) {
         self.clock = HardwareClock::new();
+
+        self.cpu_speed = CpuSpeed::Normal;
+        self.speed_switch_armed = false;
 
         match &mut self.flat_test_memory {
             Some(memory) => memory.fill(0),
@@ -97,23 +215,37 @@ impl Bus {
         }
 
         match address {
+            // Cartridge ROM.
             0x0000..=0x7FFF => self.cartridge.read_byte(address),
 
+            // External cartridge RAM.
             0xA000..=0xBFFF => self.cartridge.read_byte(address),
 
+            // Work RAM.
             0xC000..=0xDFFF => self.wram[(address - 0xC000) as usize],
 
+            // Echo RAM.
             0xE000..=0xFDFF => self.wram[(address - 0xE000) as usize],
 
+            // Hardware timer registers.
+            0xFF04..=0xFF07 => self.timer.read_register(address),
+
+            // Interrupt flags.
             0xFF0F => self.interrupt_flags | 0xE0,
-
-            0xFF80..=0xFFFE => self.hram[(address - 0xFF80) as usize],
-
-            0xFFFF => self.interrupt_enable,
 
             // LCD registers, excluding OAM DMA.
             0xFF40..=0xFF45 | 0xFF47..=0xFF4B => self.ppu.read_register(address),
 
+            // CGB speed-switching register.
+            KEY1_ADDRESS => self.read_key1(),
+
+            // High RAM.
+            0xFF80..=0xFFFE => self.hram[(address - 0xFF80) as usize],
+
+            // Interrupt enable.
+            0xFFFF => self.interrupt_enable,
+
+            // Unimplemented memory regions.
             _ => 0xFF,
         }
     }
@@ -127,33 +259,36 @@ impl Bus {
         }
 
         match address {
+            // Cartridge ROM and banking registers.
             0x0000..=0x7FFF => {
                 self.cartridge.write_byte(address, value);
             }
 
+            // External cartridge RAM.
             0xA000..=0xBFFF => {
                 self.cartridge.write_byte(address, value);
             }
 
+            // Work RAM.
             0xC000..=0xDFFF => {
                 self.wram[(address - 0xC000) as usize] = value;
             }
 
+            // Echo RAM.
             0xE000..=0xFDFF => {
                 self.wram[(address - 0xE000) as usize] = value;
             }
 
+            // Hardware timer registers.
+            0xFF04..=0xFF07 => {
+                self.timer.write_register(address, value);
+            }
+
+            // Interrupt flags.
             0xFF0F => {
                 self.interrupt_flags = value & INTERRUPT_MASK;
             }
 
-            0xFF80..=0xFFFE => {
-                self.hram[(address - 0xFF80) as usize] = value;
-            }
-
-            0xFFFF => {
-                self.interrupt_enable = value;
-            }
             // LCD registers, excluding OAM DMA.
             0xFF40..=0xFF45 | 0xFF47..=0xFF4B => {
                 let stat_requested = self.ppu.write_register(address, value);
@@ -163,6 +298,20 @@ impl Bus {
                 }
             }
 
+            // CGB speed-switching register.
+            KEY1_ADDRESS => self.write_key1(value),
+
+            // High RAM.
+            0xFF80..=0xFFFE => {
+                self.hram[(address - 0xFF80) as usize] = value;
+            }
+
+            // Interrupt enable.
+            0xFFFF => {
+                self.interrupt_enable = value;
+            }
+
+            // Ignore writes to unimplemented memory.
             _ => {}
         }
     }
@@ -216,6 +365,16 @@ mod tests {
         let cartridge = Cartridge::new(rom).unwrap();
 
         Bus::new(cartridge)
+    }
+    fn create_speed_switch_test_bus(model: Model, cgb_flag: u8) -> Bus {
+        let mut rom = vec![0; 32 * 1024];
+
+        rom[0x0143] = cgb_flag;
+        rom[0x014D] = 0xE7_u8.wrapping_sub(cgb_flag);
+
+        let cartridge = Cartridge::new(rom).unwrap();
+
+        Bus::with_model(cartridge, model)
     }
 
     #[test]
@@ -872,5 +1031,236 @@ mod tests {
 
         // Neither should repeatedly trigger during VBlank.
         assert_eq!(bus.read_byte(0xFF0F) & 0x03, 0);
+    }
+    #[test]
+    fn routes_timer_registers() {
+        let mut bus = create_test_bus();
+
+        assert_eq!(bus.read_byte(0xFF04), 0x00);
+        assert_eq!(bus.read_byte(0xFF05), 0x00);
+        assert_eq!(bus.read_byte(0xFF06), 0x00);
+        assert_eq!(bus.read_byte(0xFF07), 0xF8);
+
+        bus.write_byte(0xFF05, 0x42);
+        bus.write_byte(0xFF06, 0x77);
+        bus.write_byte(0xFF07, 0xFF);
+
+        assert_eq!(bus.read_byte(0xFF05), 0x42);
+        assert_eq!(bus.read_byte(0xFF06), 0x77);
+
+        // Only bits 0 through 2 are writable.
+        assert_eq!(bus.read_byte(0xFF07), 0xFF);
+
+        bus.write_byte(0xFF07, 0x00);
+
+        assert_eq!(bus.read_byte(0xFF07), 0xF8);
+
+        bus.advance_cpu_cycles(256);
+
+        assert_eq!(bus.read_byte(0xFF04), 1);
+
+        bus.write_byte(0xFF04, 0xFF);
+
+        assert_eq!(bus.read_byte(0xFF04), 0);
+    }
+
+    #[test]
+    fn timer_advances_when_lcd_is_disabled() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF40, 0x00);
+        bus.write_byte(0xFF07, 0x05);
+
+        bus.advance_cpu_cycles(256);
+
+        assert_eq!(bus.clock().total_dots(), 256);
+
+        assert!(!bus.ppu().lcd_enabled());
+        assert_eq!(bus.ppu().ly(), 0);
+
+        assert_eq!(bus.timer().div(), 1);
+        assert_eq!(bus.timer().tima(), 16);
+    }
+
+    #[test]
+    fn timer_interrupt_is_requested_after_reload_delay() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF05, 0xFF);
+        bus.write_byte(0xFF06, 0x42);
+        bus.write_byte(0xFF07, 0x05);
+
+        bus.advance_cpu_cycles(16);
+
+        assert_eq!(bus.read_byte(0xFF05), 0);
+        assert_eq!(bus.read_byte(0xFF0F) & 0x04, 0);
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.read_byte(0xFF05), 0x42);
+        assert_eq!(bus.read_byte(0xFF0F) & 0x04, 0x04);
+
+        // IF is set independently of interrupt enable.
+        assert_eq!(bus.pending_interrupts(), 0);
+
+        bus.write_byte(0xFFFF, 0x04);
+
+        assert_eq!(bus.pending_interrupts(), 0x04);
+
+        bus.write_byte(0xFF0F, 0);
+
+        bus.advance_cpu_cycles(12);
+
+        assert_eq!(bus.read_byte(0xFF05), 0x43);
+        assert_eq!(bus.read_byte(0xFF0F) & 0x04, 0);
+    }
+
+    #[test]
+    fn bus_preserves_model_specific_timer_behavior() {
+        let dmg_cartridge = Cartridge::new(vec![0; 32 * 1024]).unwrap();
+
+        let cgb_cartridge = Cartridge::new(vec![0; 32 * 1024]).unwrap();
+
+        let mut dmg = Bus::with_model(dmg_cartridge, Model::Dmg);
+
+        let mut cgb = Bus::with_model(cgb_cartridge, Model::Cgb);
+
+        dmg.write_byte(0xFF07, 0x05);
+        cgb.write_byte(0xFF07, 0x05);
+
+        dmg.advance_cpu_cycles(8);
+        cgb.advance_cpu_cycles(8);
+
+        dmg.write_byte(0xFF07, 0x01);
+        cgb.write_byte(0xFF07, 0x01);
+
+        assert_eq!(dmg.read_byte(0xFF05), 1);
+        assert_eq!(cgb.read_byte(0xFF05), 0);
+    }
+
+    #[test]
+    fn key1_initializes_to_normal_speed() {
+        let bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        assert!(bus.cgb_features_enabled());
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Normal);
+        assert!(!bus.speed_switch_armed());
+
+        assert_eq!(bus.read_byte(0xFF4D), 0x7E);
+    }
+    #[test]
+    fn key1_only_allows_writing_prepare_bit() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF4D, 0x80);
+
+        assert_eq!(bus.read_byte(0xFF4D), 0x7E);
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Normal);
+
+        bus.write_byte(0xFF4D, 0xFF);
+
+        assert_eq!(bus.read_byte(0xFF4D), 0x7F);
+        assert!(bus.speed_switch_armed());
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Normal);
+
+        bus.write_byte(0xFF4D, 0x00);
+
+        assert_eq!(bus.read_byte(0xFF4D), 0x7E);
+        assert!(!bus.speed_switch_armed());
+    }
+    #[test]
+    fn switches_between_normal_and_double_speed() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF4D, 0x01);
+
+        assert!(bus.complete_stop());
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Double);
+        assert_eq!(bus.read_byte(0xFF4D), 0xFE);
+        assert!(!bus.speed_switch_armed());
+
+        bus.write_byte(0xFF4D, 0x01);
+
+        assert_eq!(bus.read_byte(0xFF4D), 0xFF);
+
+        assert!(bus.complete_stop());
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Normal);
+        assert_eq!(bus.read_byte(0xFF4D), 0x7E);
+        assert!(!bus.speed_switch_armed());
+    }
+    #[test]
+    fn key1_is_unavailable_outside_cgb_mode() {
+        let cases = [(Model::Dmg, 0x00), (Model::Dmg, 0x80), (Model::Cgb, 0x00)];
+
+        for (model, cgb_flag) in cases {
+            let mut bus = create_speed_switch_test_bus(model, cgb_flag);
+
+            assert!(!bus.cgb_features_enabled());
+            assert_eq!(bus.read_byte(0xFF4D), 0xFF);
+
+            bus.write_byte(0xFF4D, 0x01);
+
+            assert!(!bus.speed_switch_armed());
+            assert!(!bus.complete_stop());
+            assert_eq!(bus.cpu_speed(), CpuSpeed::Normal);
+            assert_eq!(bus.read_byte(0xFF4D), 0xFF);
+        }
+    }
+    #[test]
+    fn double_speed_advances_fewer_ppu_dots() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.advance_cpu_cycles(16);
+
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 16);
+        assert_eq!(bus.clock().total_dots(), 16);
+
+        bus.write_byte(0xFF4D, 0x01);
+        assert!(bus.complete_stop());
+
+        bus.advance_cpu_cycles(16);
+
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 32);
+        assert_eq!(bus.clock().total_dots(), 24);
+
+        bus.write_byte(0xFF4D, 0x01);
+        assert!(bus.complete_stop());
+
+        bus.advance_cpu_cycles(16);
+
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 48);
+        assert_eq!(bus.clock().total_dots(), 40);
+    }
+    #[test]
+    fn speed_switch_resets_divider_and_preserves_timer_rate() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF07, 0x00);
+
+        bus.advance_cpu_cycles(256);
+
+        assert_eq!(bus.read_byte(0xFF04), 1);
+
+        bus.write_byte(0xFF4D, 0x01);
+        assert!(bus.complete_stop());
+
+        assert_eq!(bus.read_byte(0xFF04), 0);
+
+        bus.write_byte(0xFF05, 0x00);
+        bus.write_byte(0xFF07, 0x05);
+
+        let initial_dots = bus.clock().total_dots();
+
+        bus.advance_cpu_cycles(16);
+
+        assert_eq!(bus.read_byte(0xFF05), 1);
+
+        assert_eq!(bus.clock().total_dots() - initial_dots, 8);
+
+        bus.advance_cpu_cycles(16);
+
+        assert_eq!(bus.read_byte(0xFF05), 2);
+
+        assert_eq!(bus.clock().total_dots() - initial_dots, 16);
     }
 }

@@ -1179,3 +1179,173 @@ fn stat_coincidence_interrupt_wakes_halted_cpu() {
     // CPU interrupt servicing acknowledged the request.
     assert_eq!(emulator.bus().read_byte(0xFF0F) & 0x02, 0);
 }
+#[test]
+fn timer_interrupt_wakes_halted_cpu() {
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+
+    let program = [
+        0x3E, 0x42, // LD A, $42
+        0xE0, 0x06, // LDH ($06), A: TMA
+        0x3E, 0xFF, // LD A, $FF
+        0xE0, 0x05, // LDH ($05), A: TIMA
+        0x3E, 0x04, // LD A, $04
+        0xE0, 0x07, // LDH ($07), A: TAC
+        0x3E, 0x04, // LD A, $04
+        0xEA, 0xFF, 0xFF, // LD ($FFFF), A: IE
+        0xFB, // EI
+        0x76, // HALT
+        0xD3, // Illegal opcode
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    // Timer interrupt handler at $0050.
+    let handler = [
+        0x3E, 0x42, // LD A, $42
+        0xEA, 0x00, 0xC0, // LD ($C000), A
+        0xC3, 0x55, 0x00, // JP $0055
+    ];
+
+    let start = 0x0050;
+    let end = start + handler.len();
+
+    rom[start..end].copy_from_slice(&handler);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(300);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    // Exactly one timer interrupt was generated.
+    assert_eq!(emulator.bus().timer().interrupt_count(), 1);
+
+    // The interrupt handler executed successfully.
+    assert_eq!(emulator.bus().read_byte(0xC000), 0x42);
+
+    assert_eq!(emulator.cpu().registers.pc, 0x0055);
+
+    // CPU interrupt servicing acknowledged the request.
+    assert_eq!(emulator.bus().read_byte(0xFF0F) & 0x04, 0);
+}
+fn create_cgb_speed_test_emulator(program: &[u8]) -> Emulator {
+    let mut rom = vec![0; 32 * 1024];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(program);
+
+    rom[0x0143] = 0xC0;
+    rom[0x014D] = 0x27;
+
+    let cartridge = Cartridge::new(rom).unwrap();
+
+    Emulator::new(cartridge, Model::Cgb)
+}
+#[test]
+fn cpu_executes_cgb_speed_switch() {
+    use zerogb::clock::CpuSpeed;
+    use zerogb::cpu::CpuState;
+
+    let mut emulator = create_cgb_speed_test_emulator(&[
+        0x3E, 0x01, // LD A, $01
+        0xE0, 0x4D, // LDH ($FF4D), A
+        0x10, 0x00, // STOP
+        0x00, // NOP
+        0x3E, 0x42, // LD A, $42
+    ]);
+
+    assert_eq!(emulator.step(), Ok(8));
+    assert_eq!(emulator.step(), Ok(12));
+
+    assert_eq!(emulator.bus().cpu_speed(), CpuSpeed::Normal);
+
+    assert_eq!(emulator.bus().read_byte(0xFF4D), 0x7F);
+
+    assert_eq!(emulator.step(), Ok(4));
+
+    assert_eq!(emulator.bus().cpu_speed(), CpuSpeed::Double);
+
+    assert_eq!(emulator.cpu().state(), CpuState::Running);
+
+    assert_eq!(emulator.bus().read_byte(0xFF4D), 0xFE);
+    assert_eq!(emulator.cpu().registers.pc, 0x0106);
+
+    assert_eq!(emulator.bus().clock().total_dots(), 24);
+
+    assert_eq!(emulator.step(), Ok(4));
+
+    assert_eq!(emulator.bus().clock().total_dots(), 26);
+
+    assert_eq!(emulator.step(), Ok(8));
+
+    assert_eq!(emulator.cpu().registers.a, 0x42);
+    assert_eq!(emulator.cpu().registers.pc, 0x0109);
+    assert_eq!(emulator.cpu().total_cycles(), 36);
+
+    assert_eq!(emulator.bus().clock().total_dots(), 30);
+}
+#[test]
+fn cpu_can_return_to_normal_speed() {
+    use zerogb::clock::CpuSpeed;
+    use zerogb::cpu::CpuState;
+
+    let mut emulator = create_cgb_speed_test_emulator(&[
+        0x3E, 0x01, // LD A, $01
+        0xE0, 0x4D, // Arm speed switch
+        0x10, 0x00, // Enter double speed
+        0xE0, 0x4D, // Arm another speed switch
+        0x10, 0x00, // Return to normal speed
+        0x00, // NOP
+    ]);
+
+    let result = emulator.run(6);
+
+    assert_eq!(result.instructions, 6);
+    assert_eq!(result.cycles, 44);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.bus().cpu_speed(), CpuSpeed::Normal);
+
+    assert_eq!(emulator.cpu().state(), CpuState::Running);
+
+    assert_eq!(emulator.bus().read_byte(0xFF4D), 0x7E);
+
+    assert_eq!(emulator.bus().clock().total_dots(), 36);
+}
+#[test]
+fn unarmed_cgb_stop_suspends_cpu_execution() {
+    use zerogb::clock::CpuSpeed;
+    use zerogb::cpu::CpuState;
+
+    let mut emulator = create_cgb_speed_test_emulator(&[
+        0x00, // NOP
+        0x10, 0x00, // STOP without arming KEY1
+        0x00, // NOP
+    ]);
+
+    assert_eq!(emulator.step(), Ok(4));
+    assert_eq!(emulator.step(), Ok(4));
+
+    assert_eq!(emulator.cpu().state(), CpuState::Stopped);
+
+    assert_eq!(emulator.bus().cpu_speed(), CpuSpeed::Normal);
+
+    assert_eq!(emulator.cpu().registers.pc, 0x0103);
+
+    assert_eq!(emulator.step(), Ok(0));
+
+    assert_eq!(emulator.cpu().registers.pc, 0x0103);
+    assert_eq!(emulator.cpu().total_cycles(), 8);
+
+    assert_eq!(emulator.bus().clock().total_dots(), 8);
+}

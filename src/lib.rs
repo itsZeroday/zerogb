@@ -7,3 +7,4 @@ pub mod cpu;
 pub mod emulator;
 pub mod model;
 pub mod ppu;
+pub mod timer;

@@ -169,6 +169,29 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("OBJ Palette 1:        0x{:02X}", ppu.read_register(0xFF49));
 
+    let timer = emulator.bus().timer();
+
+    println!();
+    println!("Final Timer Status");
+    println!("--------------------------------");
+
+    println!("Internal Divider:     0x{:04X}", timer.divider());
+
+    println!("DIV Register:         0x{:02X}", timer.div());
+
+    println!("TIMA Register:        0x{:02X}", timer.tima());
+
+    println!("TMA Register:         0x{:02X}", timer.tma());
+
+    println!("TAC Register:         0x{:02X}", timer.tac());
+
+    println!("Timer Enabled:        {}", timer.enabled());
+
+    println!("Timer Period:         {} CPU cycles", timer.period());
+
+    println!("Pending Reload:       {:?}", timer.pending_reload_cycles());
+
+    println!("Timer Interrupts:     {}", timer.interrupt_count());
     let registers = &emulator.cpu().registers;
 
     println!("\nFinal CPU Registers");
@@ -210,6 +233,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             emulator.bus().read_byte(address)
         );
     }
+
+    println!("CPU Speed:            {:?}", emulator.bus().cpu_speed());
+
+    println!("CPU Execution State:  {:?}", emulator.cpu().state());
+
+    println!(
+        "CGB Features Enabled: {}",
+        emulator.bus().cgb_features_enabled()
+    );
+
+    println!(
+        "KEY1 Register:        0x{:02X}",
+        emulator.bus().read_byte(0xFF4D)
+    );
+
+    println!(
+        "Speed Switch Armed:   {}",
+        emulator.bus().speed_switch_armed()
+    );
 
     Ok(())
 }
