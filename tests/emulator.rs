@@ -1349,3 +1349,48 @@ fn unarmed_cgb_stop_suspends_cpu_execution() {
 
     assert_eq!(emulator.bus().clock().total_dots(), 8);
 }
+#[test]
+fn executes_program_from_switched_mbc3_rom_bank() {
+    let mut rom = vec![0; 64 * 1024];
+
+    rom[0x0143] = 0xC0;
+    rom[0x0147] = 0x13;
+    rom[0x0148] = 0x01;
+    rom[0x0149] = 0x03;
+
+    // Program stored in fixed ROM bank zero.
+    let program = [
+        0x3E, 0x02, // LD A, $02
+        0xEA, 0x00, 0x20, // LD ($2000), A
+        0xC3, 0x00, 0x40, // JP $4000
+    ];
+
+    rom[0x0100..0x0100 + program.len()].copy_from_slice(&program);
+
+    // Bank 1 contains an invalid opcode at its start.
+    rom[0x4000] = 0xD3;
+
+    // Bank 2 contains the expected destination program.
+    rom[0x8000] = 0x3E; // LD A, immediate
+    rom[0x8001] = 0x42;
+
+    rom[0x014D] = rom[0x0134..=0x014C].iter().fold(0_u8, |checksum, &byte| {
+        checksum.wrapping_sub(byte).wrapping_sub(1)
+    });
+
+    let cartridge = Cartridge::new(rom).unwrap();
+
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(4);
+
+    assert_eq!(result.instructions, 4);
+    assert_eq!(result.cycles, 48);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.bus().cartridge().selected_rom_bank(), 2);
+
+    assert_eq!(emulator.cpu().registers.a, 0x42);
+    assert_eq!(emulator.cpu().registers.pc, 0x4002);
+}

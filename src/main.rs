@@ -253,5 +253,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         emulator.bus().speed_switch_armed()
     );
 
+    println!(
+        "Selected ROM Bank:    {} (0x{:02X})",
+        emulator.bus().cartridge().selected_rom_bank(),
+        emulator.bus().cartridge().selected_rom_bank()
+    );
+
     Ok(())
 }

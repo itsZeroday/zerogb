@@ -1,3 +1,7 @@
+mod mbc3;
+
+use mbc3::Mbc3;
+
 /// Minimum ROM length required to contain the complete standard Game Boy cartridge header.
 const HEADER_END: usize = 0x150;
 
@@ -182,6 +186,7 @@ impl CartridgeHeader {
 pub struct Cartridge {
     header: CartridgeHeader,
     rom: Vec<u8>,
+    mbc3: Option<Mbc3>,
 }
 
 impl Cartridge {
@@ -189,7 +194,18 @@ impl Cartridge {
     pub fn new(rom: Vec<u8>) -> Result<Self, CartridgeError> {
         let header = CartridgeHeader::parse(&rom)?;
 
-        Ok(Self { header, rom })
+        let mbc3 = match rom[0x0147] {
+            // MBC3 variants without external RAM.
+            0x0F | 0x11 => Some(Mbc3::new(0)),
+
+            // MBC3 variants with external RAM.
+            0x10 | 0x12 | 0x13 => Some(Mbc3::new(header.ram_size)),
+
+            // ROM-only and other unimplemented controllers.
+            _ => None,
+        };
+
+        Ok(Self { header, rom, mbc3 })
     }
 
     /// Returns the cartridge header.
@@ -202,18 +218,35 @@ impl Cartridge {
         &self.rom
     }
 
-    /// Reads a byte from the cartridge's ROM address space.
+    /// Returns the selected ROM bank register.
+    ///
+    /// ROM-only cartridges expose their second ROM bank
+    /// without bank switching.
+    pub fn selected_rom_bank(&self) -> u8 {
+        match &self.mbc3 {
+            Some(controller) => controller.selected_rom_bank(),
+            None => 1,
+        }
+    }
+
+    /// Reads a byte from the cartridge address space.
     pub fn read_byte(&self, address: u16) -> u8 {
+        if let Some(controller) = &self.mbc3 {
+            return controller.read_byte(&self.rom, address);
+        }
+
         match address {
-            0x0000..=0x7FFF => self.rom.get(address as usize).copied().unwrap_or(0xFF),
+            0x0000..=0x7FFF => self.rom.get(usize::from(address)).copied().unwrap_or(0xFF),
+
             _ => 0xFF,
         }
     }
 
     /// Writes a byte to the cartridge address space.
-    pub fn write_byte(&mut self, _address: u16, _value: u8) {
-        // ROM-only cartridges ignore writes.
-        // Memory bank controller behavior will be implemented later.
+    pub fn write_byte(&mut self, address: u16, value: u8) {
+        if let Some(controller) = &mut self.mbc3 {
+            controller.write_byte(address, value);
+        }
     }
 }
 
@@ -463,5 +496,193 @@ mod tests {
         cartridge.write_byte(0xA000, 0x42);
 
         assert_eq!(cartridge.read_byte(0xA000), 0xFF);
+    }
+
+    fn create_mbc3_test_cartridge() -> Cartridge {
+        // 64 KiB ROM containing four 16 KiB banks.
+        let bank_size = 16 * 1024;
+
+        let mut rom = vec![0; 4 * bank_size];
+
+        // Fill each bank with a distinct value.
+        for bank in 0..4 {
+            let start = bank * bank_size;
+            let end = start + bank_size;
+
+            rom[start..end].fill(bank as u8);
+        }
+
+        rom[0x0143] = 0xC0; // CGB required
+        rom[0x0147] = 0x13; // MBC3 + RAM + battery
+        rom[0x0148] = 0x01; // 64 KiB ROM
+        rom[0x0149] = 0x03; // 32 KiB RAM
+
+        rom[0x014D] = calculate_header_checksum(&rom);
+
+        Cartridge::new(rom).unwrap()
+    }
+
+    #[test]
+    fn mbc3_initializes_rom_bank_one() {
+        let cartridge = create_mbc3_test_cartridge();
+
+        assert_eq!(cartridge.selected_rom_bank(), 1);
+
+        assert_eq!(cartridge.read_byte(0x0000), 0);
+        assert_eq!(cartridge.read_byte(0x3FFF), 0);
+
+        assert_eq!(cartridge.read_byte(0x4000), 1);
+        assert_eq!(cartridge.read_byte(0x7FFF), 1);
+    }
+    #[test]
+    fn mbc3_switches_rom_banks() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        for bank in 1..=3 {
+            cartridge.write_byte(0x2000, bank);
+
+            assert_eq!(cartridge.selected_rom_bank(), bank);
+            assert_eq!(cartridge.read_byte(0x4000), bank);
+            assert_eq!(cartridge.read_byte(0x7FFF), bank);
+        }
+    }
+    #[test]
+    fn mbc3_preserves_fixed_rom_bank() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        for bank in 1..=3 {
+            cartridge.write_byte(0x2000, bank);
+
+            assert_eq!(cartridge.read_byte(0x0000), 0);
+            assert_eq!(cartridge.read_byte(0x3FFF), 0);
+        }
+    }
+    #[test]
+    fn mbc3_remaps_rom_bank_zero_to_one() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        cartridge.write_byte(0x2000, 0x03);
+        assert_eq!(cartridge.read_byte(0x4000), 3);
+
+        cartridge.write_byte(0x2000, 0x00);
+
+        assert_eq!(cartridge.selected_rom_bank(), 1);
+        assert_eq!(cartridge.read_byte(0x4000), 1);
+    }
+    #[test]
+    fn mbc3_addresses_all_128_rom_banks() {
+        let bank_size = 16 * 1024;
+
+        let mut rom = vec![0; 128 * bank_size];
+
+        for bank in 0..128 {
+            let start = bank * bank_size;
+            let end = start + bank_size;
+
+            rom[start..end].fill(bank as u8);
+        }
+
+        rom[0x0147] = 0x13;
+        rom[0x0148] = 0x06;
+        rom[0x0149] = 0x03;
+
+        rom[0x014D] = calculate_header_checksum(&rom);
+
+        let mut cartridge = Cartridge::new(rom).unwrap();
+
+        for bank in 1..=127 {
+            cartridge.write_byte(0x2000, bank);
+
+            assert_eq!(cartridge.selected_rom_bank(), bank);
+            assert_eq!(cartridge.read_byte(0x4000), bank);
+            assert_eq!(cartridge.read_byte(0x7FFF), bank);
+        }
+
+        // Bit 7 must be ignored.
+        cartridge.write_byte(0x2000, 0xFF);
+
+        assert_eq!(cartridge.selected_rom_bank(), 127);
+        assert_eq!(cartridge.read_byte(0x4000), 127);
+    }
+    #[test]
+    fn mbc3_mirrors_smaller_rom_banks() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        cartridge.write_byte(0x2000, 0x05);
+
+        assert_eq!(cartridge.selected_rom_bank(), 5);
+        assert_eq!(cartridge.read_byte(0x4000), 1);
+
+        cartridge.write_byte(0x2000, 0x06);
+
+        assert_eq!(cartridge.read_byte(0x4000), 2);
+    }
+    #[test]
+    fn mbc3_requires_ram_enable() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        assert_eq!(cartridge.read_byte(0xA000), 0xFF);
+
+        cartridge.write_byte(0xA000, 0x42);
+
+        cartridge.write_byte(0x0000, 0x0A);
+
+        assert_eq!(cartridge.read_byte(0xA000), 0);
+
+        cartridge.write_byte(0xA000, 0x42);
+
+        assert_eq!(cartridge.read_byte(0xA000), 0x42);
+
+        cartridge.write_byte(0x0000, 0x00);
+
+        assert_eq!(cartridge.read_byte(0xA000), 0xFF);
+
+        cartridge.write_byte(0xA000, 0x99);
+
+        cartridge.write_byte(0x0000, 0x1A);
+
+        assert_eq!(cartridge.read_byte(0xA000), 0x42);
+    }
+    #[test]
+    fn mbc3_preserves_independent_ram_banks() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        cartridge.write_byte(0x0000, 0x0A);
+
+        for bank in 0..=3 {
+            cartridge.write_byte(0x4000, bank);
+
+            cartridge.write_byte(0xA000, 0x10 + bank);
+            cartridge.write_byte(0xBFFF, 0x20 + bank);
+        }
+
+        for bank in 0..=3 {
+            cartridge.write_byte(0x4000, bank);
+
+            assert_eq!(cartridge.read_byte(0xA000), 0x10 + bank);
+
+            assert_eq!(cartridge.read_byte(0xBFFF), 0x20 + bank);
+        }
+    }
+    #[test]
+    fn mbc3_rtc_selection_does_not_corrupt_ram() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        cartridge.write_byte(0x0000, 0x0A);
+        cartridge.write_byte(0x4000, 0x00);
+
+        cartridge.write_byte(0xA000, 0x42);
+
+        // Select an RTC register.
+        cartridge.write_byte(0x4000, 0x08);
+
+        assert_eq!(cartridge.read_byte(0xA000), 0xFF);
+
+        cartridge.write_byte(0xA000, 0x99);
+
+        // Return to RAM bank zero.
+        cartridge.write_byte(0x4000, 0x00);
+
+        assert_eq!(cartridge.read_byte(0xA000), 0x42);
     }
 }

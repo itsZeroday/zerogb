@@ -351,6 +351,11 @@ impl Bus {
         self.write_byte(address, low);
         self.write_byte(address.wrapping_add(1), high);
     }
+
+    /// Returns a read-only reference to the loaded cartridge.
+    pub fn cartridge(&self) -> &Cartridge {
+        &self.cartridge
+    }
 }
 #[cfg(test)]
 mod tests {
