@@ -37,13 +37,26 @@ impl Register8 {
         }
     }
 }
-/// Identifies a 16-bit immediate-load destination.
+/// General-purpose 16-bit register operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Register16 {
     BC,
     DE,
     HL,
     SP,
+}
+
+impl Register16 {
+    /// Decodes a two-bit register pair encoding.
+    pub fn from_encoding(encoding: u8) -> Option<Self> {
+        match encoding {
+            0 => Some(Self::BC),
+            1 => Some(Self::DE),
+            2 => Some(Self::HL),
+            3 => Some(Self::SP),
+            _ => None,
+        }
+    }
 }
 
 /// The programmer-visible registers of the SM83 CPU.
@@ -628,6 +641,21 @@ mod tests {
     fn rejects_out_of_range_register_encodings() {
         for encoding in 8u8..=u8::MAX {
             assert_eq!(Register8::from_encoding(encoding), None);
+        }
+    }
+
+    #[test]
+    fn decodes_16_bit_register_encodings() {
+        assert_eq!(Register16::from_encoding(0), Some(Register16::BC));
+        assert_eq!(Register16::from_encoding(1), Some(Register16::DE));
+        assert_eq!(Register16::from_encoding(2), Some(Register16::HL));
+        assert_eq!(Register16::from_encoding(3), Some(Register16::SP));
+    }
+
+    #[test]
+    fn rejects_invalid_16_bit_register_encodings() {
+        for encoding in 4..=u8::MAX {
+            assert_eq!(Register16::from_encoding(encoding), None);
         }
     }
 }

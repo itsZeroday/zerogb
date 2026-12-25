@@ -86,6 +86,36 @@ pub(super) fn compare8(registers: &mut Registers, lhs: u8, rhs: u8) {
     subtract8(registers, lhs, rhs, false);
 }
 
+/// Adds two 16-bit values using ADD HL flag behavior.
+pub(super) fn add16(registers: &mut Registers, lhs: u16, rhs: u16) -> u16 {
+    let (result, carry) = lhs.overflowing_add(rhs);
+
+    let half_carry = (lhs & 0x0FFF) + (rhs & 0x0FFF) > 0x0FFF;
+
+    registers.set_flag(Flag::Subtract, false);
+    registers.set_flag(Flag::HalfCarry, half_carry);
+    registers.set_flag(Flag::Carry, carry);
+
+    result
+}
+
+/// Adds a signed 8-bit offset to the stack pointer.
+pub(super) fn add_sp_offset(registers: &mut Registers, sp: u16, offset: u8) -> u16 {
+    let signed_offset = i16::from(offset as i8);
+
+    let result = sp.wrapping_add_signed(signed_offset);
+
+    let unsigned_offset = u16::from(offset);
+
+    let half_carry = (sp & 0x000F) + (unsigned_offset & 0x000F) > 0x000F;
+
+    let carry = (sp & 0x00FF) + unsigned_offset > 0x00FF;
+
+    registers.set_flags(false, false, half_carry, carry);
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +585,172 @@ mod tests {
 
                     assert_eq!(registers.flag(Flag::Carry), lhs < rhs);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn adds_normal_16_bit_values() {
+        let mut registers = Registers::new();
+        registers.set_f(0x70);
+
+        let result = add16(&mut registers, 0x1234, 0x1111);
+
+        assert_eq!(result, 0x2345);
+        assert_eq!(registers.f(), 0x00);
+    }
+
+    #[test]
+    fn addition16_detects_half_carry() {
+        let mut registers = Registers::new();
+
+        let result = add16(&mut registers, 0x0FFF, 0x0001);
+
+        assert_eq!(result, 0x1000);
+        assert!(registers.flag(Flag::HalfCarry));
+        assert!(!registers.flag(Flag::Carry));
+        assert!(!registers.flag(Flag::Subtract));
+    }
+
+    #[test]
+    fn addition16_detects_overflow() {
+        let mut registers = Registers::new();
+
+        let result = add16(&mut registers, 0xFFFF, 0x0001);
+
+        assert_eq!(result, 0x0000);
+        assert!(registers.flag(Flag::HalfCarry));
+        assert!(registers.flag(Flag::Carry));
+        assert!(!registers.flag(Flag::Zero));
+    }
+
+    #[test]
+    fn addition16_preserves_zero_flag() {
+        let mut registers = Registers::new();
+
+        registers.set_flag(Flag::Zero, true);
+
+        let result = add16(&mut registers, 0x0001, 0x0001);
+
+        assert_eq!(result, 0x0002);
+        assert!(registers.flag(Flag::Zero));
+
+        registers.set_flag(Flag::Zero, false);
+
+        let result = add16(&mut registers, 0xFFFF, 0x0001);
+
+        assert_eq!(result, 0x0000);
+        assert!(!registers.flag(Flag::Zero));
+    }
+
+    #[test]
+    fn addition16_carry_without_half_carry() {
+        let mut registers = Registers::new();
+
+        let result = add16(&mut registers, 0xF000, 0x1000);
+
+        assert_eq!(result, 0x0000);
+        assert!(registers.flag(Flag::Carry));
+        assert!(!registers.flag(Flag::HalfCarry));
+    }
+    #[test]
+    fn adds_positive_stack_pointer_offset() {
+        let mut registers = Registers::new();
+        registers.set_f(0xF0);
+
+        let result = add_sp_offset(&mut registers, 0x1234, 0x05);
+
+        assert_eq!(result, 0x1239);
+        assert_eq!(registers.f(), 0x00);
+    }
+
+    #[test]
+    fn adds_negative_stack_pointer_offset() {
+        let mut registers = Registers::new();
+
+        let result = add_sp_offset(&mut registers, 0x1234, 0xFE);
+
+        assert_eq!(result, 0x1232);
+        assert_eq!(registers.f(), 0x30);
+    }
+
+    #[test]
+    fn stack_pointer_offset_detects_half_carry() {
+        let mut registers = Registers::new();
+
+        let result = add_sp_offset(&mut registers, 0x000F, 0x01);
+
+        assert_eq!(result, 0x0010);
+        assert_eq!(registers.f(), 0x20);
+    }
+
+    #[test]
+    fn stack_pointer_offset_detects_carry() {
+        let mut registers = Registers::new();
+
+        let result = add_sp_offset(&mut registers, 0x00F0, 0x10);
+
+        assert_eq!(result, 0x0100);
+        assert_eq!(registers.f(), 0x10);
+    }
+
+    #[test]
+    fn stack_pointer_offset_wraps_above_address_space() {
+        let mut registers = Registers::new();
+
+        let result = add_sp_offset(&mut registers, 0xFFFF, 0x01);
+
+        assert_eq!(result, 0x0000);
+        assert_eq!(registers.f(), 0x30);
+    }
+
+    #[test]
+    fn stack_pointer_offset_wraps_below_address_space() {
+        let mut registers = Registers::new();
+
+        let result = add_sp_offset(&mut registers, 0x0000, 0xFF);
+
+        assert_eq!(result, 0xFFFF);
+        assert_eq!(registers.f(), 0x00);
+    }
+    #[test]
+    fn stack_pointer_offset_is_correct_for_every_input() {
+        let mut registers = Registers::new();
+
+        for sp in 0..=u16::MAX {
+            for offset in 0..=u8::MAX {
+                let wide_sp = i32::from(sp);
+                let wide_offset = i32::from(offset);
+
+                let signed_offset = if wide_offset >= 128 {
+                    wide_offset - 256
+                } else {
+                    wide_offset
+                };
+
+                let expected_result = (wide_sp + signed_offset).rem_euclid(65536) as u16;
+
+                let expected_half_carry = (wide_sp % 16) + (wide_offset % 16) >= 16;
+
+                let expected_carry = (wide_sp % 256) + wide_offset >= 256;
+
+                let expected_flags =
+                    (u8::from(expected_half_carry) << 5) | (u8::from(expected_carry) << 4);
+
+                registers.set_f(0xF0);
+
+                let result = add_sp_offset(&mut registers, sp, offset);
+
+                assert_eq!(
+                    result, expected_result,
+                    "Incorrect result: SP={sp:#06X}, offset={offset:#04X}"
+                );
+
+                assert_eq!(
+                    registers.f(),
+                    expected_flags,
+                    "Incorrect flags: SP={sp:#06X}, offset={offset:#04X}"
+                );
             }
         }
     }

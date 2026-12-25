@@ -522,3 +522,77 @@ fn executes_cgb_startup_comparison() {
     assert_eq!(registers.f(), 0xC0);
     assert_eq!(registers.pc, 0x0170);
 }
+fn prepare_arithmetic16_emulator(program: &[u8]) -> zerogb::emulator::Emulator {
+    let mut rom = vec![0; 0x8000];
+
+    rom[0x014D] = 0xE7;
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(program);
+
+    let cartridge = zerogb::cartridge::Cartridge::new(rom).unwrap();
+
+    zerogb::emulator::Emulator::new(cartridge, zerogb::model::Model::Cgb)
+}
+#[test]
+fn executes_16_bit_arithmetic_program() {
+    let program = [
+        0x21, 0xFF, 0x0F, // LD HL, 0x0FFF
+        0x01, 0x01, 0x00, // LD BC, 0x0001
+        0x09, // ADD HL, BC
+        0x23, // INC HL
+        0x0B, // DEC BC
+        0x09, // ADD HL, BC
+    ];
+
+    let mut emulator = prepare_arithmetic16_emulator(&program);
+
+    let result = emulator.run(6);
+
+    assert_eq!(result.instructions, 6);
+    assert_eq!(result.cycles, 56);
+
+    assert!(matches!(
+        result.stop_reason,
+        zerogb::emulator::StopReason::InstructionLimit
+    ));
+
+    let cpu = emulator.cpu();
+
+    assert_eq!(cpu.registers.hl(), 0x1001);
+    assert_eq!(cpu.registers.bc(), 0x0000);
+    assert_eq!(cpu.registers.f(), 0x80);
+    assert_eq!(cpu.registers.pc, 0x010A);
+    assert_eq!(cpu.total_cycles(), 56);
+}
+#[test]
+fn executes_signed_stack_pointer_program() {
+    let program = [
+        0x31, 0xF8, 0xFF, // LD SP, 0xFFF8
+        0xE8, 0xFE, // ADD SP, -2
+        0xF8, 0x0A, // LD HL, SP+10
+        0xF9, // LD SP, HL
+    ];
+
+    let mut emulator = prepare_arithmetic16_emulator(&program);
+
+    let result = emulator.run(4);
+
+    assert_eq!(result.instructions, 4);
+    assert_eq!(result.cycles, 48);
+
+    assert!(matches!(
+        result.stop_reason,
+        zerogb::emulator::StopReason::InstructionLimit
+    ));
+
+    let cpu = emulator.cpu();
+
+    assert_eq!(cpu.registers.sp, 0x0000);
+    assert_eq!(cpu.registers.hl(), 0x0000);
+    assert_eq!(cpu.registers.f(), 0x30);
+    assert_eq!(cpu.registers.pc, 0x0108);
+    assert_eq!(cpu.total_cycles(), 48);
+}

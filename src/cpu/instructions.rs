@@ -57,7 +57,7 @@ pub enum ArithmeticSource {
     Immediate,
 }
 
-/// Instructions currently supported by the processor.
+/// A decoded SM83 instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
     Nop,
@@ -98,6 +98,13 @@ pub enum Instruction {
         operation: Arithmetic8,
         source: ArithmeticSource,
     },
+
+    Increment16(Register16),
+    Decrement16(Register16),
+
+    AddHl(Register16),
+    AddSpOffset,
+    LoadHlFromSpOffset,
 
     JumpAbsolute,
 }
@@ -286,9 +293,32 @@ impl Instruction {
                 operation: Arithmetic8::Compare,
                 source: ArithmeticSource::Immediate,
             }),
-            // Control flow.
-            0xC3 => Some(Self::JumpAbsolute),
+            // 16-bit increment.
+            0x03 | 0x13 | 0x23 | 0x33 => {
+                let encoding = (opcode >> 4) & 0b11;
 
+                Some(Self::Increment16(Register16::from_encoding(encoding)?))
+            }
+
+            // 16-bit decrement.
+            0x0B | 0x1B | 0x2B | 0x3B => {
+                let encoding = (opcode >> 4) & 0b11;
+
+                Some(Self::Decrement16(Register16::from_encoding(encoding)?))
+            }
+
+            // 16-bit addition targeting HL.
+            0x09 | 0x19 | 0x29 | 0x39 => {
+                let encoding = (opcode >> 4) & 0b11;
+
+                Some(Self::AddHl(Register16::from_encoding(encoding)?))
+            }
+
+            // Signed stack pointer arithmetic.
+            0xE8 => Some(Self::AddSpOffset),
+            0xF8 => Some(Self::LoadHlFromSpOffset),
+
+            0xC3 => Some(Self::JumpAbsolute),
             _ => None,
         }
     }
@@ -353,12 +383,12 @@ mod tests {
     }
 
     #[test]
-    fn supports_exactly_one_hundred_eighty_one_primary_opcodes() {
-        let supported = (0u8..=u8::MAX)
+    fn supports_exactly_one_hundred_ninety_five_primary_opcodes() {
+        let count = (0..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(supported, 181);
+        assert_eq!(count, 195);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -719,5 +749,65 @@ mod tests {
                 })
             );
         }
+    }
+    #[test]
+    fn decodes_all_16_bit_increment_instructions() {
+        let cases = [
+            (0x03, Register16::BC),
+            (0x13, Register16::DE),
+            (0x23, Register16::HL),
+            (0x33, Register16::SP),
+        ];
+
+        for (opcode, register) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Increment16(register))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_all_16_bit_decrement_instructions() {
+        let cases = [
+            (0x0B, Register16::BC),
+            (0x1B, Register16::DE),
+            (0x2B, Register16::HL),
+            (0x3B, Register16::SP),
+        ];
+
+        for (opcode, register) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Decrement16(register))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_all_hl_addition_instructions() {
+        let cases = [
+            (0x09, Register16::BC),
+            (0x19, Register16::DE),
+            (0x29, Register16::HL),
+            (0x39, Register16::SP),
+        ];
+
+        for (opcode, register) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::AddHl(register))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_signed_stack_pointer_operations() {
+        assert_eq!(Instruction::decode(0xE8), Some(Instruction::AddSpOffset));
+
+        assert_eq!(
+            Instruction::decode(0xF8),
+            Some(Instruction::LoadHlFromSpOffset)
+        );
     }
 }

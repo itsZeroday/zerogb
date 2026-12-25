@@ -347,6 +347,58 @@ impl Cpu {
 
                 cycles
             }
+            Instruction::Increment16(register) => {
+                let value = self.registers.read16(register);
+
+                let result = value.wrapping_add(1);
+
+                self.registers.write16(register, result);
+
+                8
+            }
+
+            Instruction::Decrement16(register) => {
+                let value = self.registers.read16(register);
+
+                let result = value.wrapping_sub(1);
+
+                self.registers.write16(register, result);
+
+                8
+            }
+
+            Instruction::AddHl(register) => {
+                let lhs = self.registers.hl();
+                let rhs = self.registers.read16(register);
+
+                let result = alu::add16(&mut self.registers, lhs, rhs);
+
+                self.registers.set_hl(result);
+
+                8
+            }
+
+            Instruction::AddSpOffset => {
+                let offset = self.fetch_byte(bus);
+                let sp = self.registers.sp;
+
+                let result = alu::add_sp_offset(&mut self.registers, sp, offset);
+
+                self.registers.sp = result;
+
+                16
+            }
+
+            Instruction::LoadHlFromSpOffset => {
+                let offset = self.fetch_byte(bus);
+                let sp = self.registers.sp;
+
+                let result = alu::add_sp_offset(&mut self.registers, sp, offset);
+
+                self.registers.set_hl(result);
+
+                12
+            }
 
             Instruction::JumpAbsolute => {
                 let destination = self.fetch_word(bus);
@@ -1796,5 +1848,223 @@ mod tests {
         assert_eq!(cpu.registers.de(), 0x5678);
         assert_eq!(cpu.registers.hl(), 0xC123);
         assert_eq!(cpu.registers.sp, 0xFFFE);
+    }
+
+    fn prepare_arithmetic16_test(program: &[u8]) -> (Cpu, Bus) {
+        let mut rom = vec![0; 0x8000];
+
+        rom[0x014D] = 0xE7;
+
+        let cartridge = crate::cartridge::Cartridge::new(rom).unwrap();
+        let mut bus = Bus::new(cartridge);
+        let mut cpu = Cpu::new();
+
+        for (offset, &byte) in program.iter().enumerate() {
+            bus.write_byte(0xC000 + offset as u16, byte);
+        }
+
+        cpu.registers.pc = 0xC000;
+
+        (cpu, bus)
+    }
+    #[test]
+    fn executes_all_16_bit_increments() {
+        use super::registers::Register16;
+
+        let cases = [
+            (0x03, Register16::BC),
+            (0x13, Register16::DE),
+            (0x23, Register16::HL),
+            (0x33, Register16::SP),
+        ];
+
+        for (opcode, register) in cases {
+            for initial in [0x0000, 0x00FF, 0x1234, 0xFFFF] {
+                let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode]);
+
+                cpu.registers.write16(register, initial);
+                cpu.registers.set_f(0xF0);
+
+                let cycles = cpu.step(&mut bus).unwrap();
+
+                assert_eq!(cpu.registers.read16(register), initial.wrapping_add(1));
+
+                assert_eq!(cpu.registers.f(), 0xF0);
+                assert_eq!(cpu.registers.pc, 0xC001);
+                assert_eq!(cycles, 8);
+                assert_eq!(cpu.total_cycles(), 8);
+            }
+        }
+    }
+    #[test]
+    fn executes_all_16_bit_decrements() {
+        use super::registers::Register16;
+
+        let cases = [
+            (0x0B, Register16::BC),
+            (0x1B, Register16::DE),
+            (0x2B, Register16::HL),
+            (0x3B, Register16::SP),
+        ];
+
+        for (opcode, register) in cases {
+            for initial in [0x0000, 0x0100, 0x1234, 0xFFFF] {
+                let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode]);
+
+                cpu.registers.write16(register, initial);
+                cpu.registers.set_f(0xF0);
+
+                let cycles = cpu.step(&mut bus).unwrap();
+
+                assert_eq!(cpu.registers.read16(register), initial.wrapping_sub(1));
+
+                assert_eq!(cpu.registers.f(), 0xF0);
+                assert_eq!(cpu.registers.pc, 0xC001);
+                assert_eq!(cycles, 8);
+                assert_eq!(cpu.total_cycles(), 8);
+            }
+        }
+    }
+    #[test]
+    fn executes_all_hl_additions() {
+        use super::registers::Register16;
+
+        let cases = [
+            (0x09, Register16::BC, 0x0001, 0x1000),
+            (0x19, Register16::DE, 0x0001, 0x1000),
+            (0x29, Register16::HL, 0x0FFF, 0x1FFE),
+            (0x39, Register16::SP, 0x0001, 0x1000),
+        ];
+
+        for (opcode, register, rhs, expected) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode]);
+
+            cpu.registers.set_hl(0x0FFF);
+            cpu.registers.write16(register, rhs);
+            cpu.registers.set_f(0xC0);
+
+            let cycles = cpu.step(&mut bus).unwrap();
+
+            assert_eq!(cpu.registers.hl(), expected);
+            assert_eq!(cpu.registers.f(), 0xA0);
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cycles, 8);
+            assert_eq!(cpu.total_cycles(), 8);
+
+            if register != Register16::HL {
+                assert_eq!(cpu.registers.read16(register), rhs);
+            }
+        }
+    }
+    #[test]
+    fn executes_add_sp_offset() {
+        let cases = [
+            (0x1234, 0x05, 0x1239, 0x00),
+            (0x1234, 0xFE, 0x1232, 0x30),
+            (0xFFFF, 0x01, 0x0000, 0x30),
+            (0x0000, 0xFF, 0xFFFF, 0x00),
+        ];
+
+        for (sp, offset, expected, flags) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[0xE8, offset]);
+
+            cpu.registers.sp = sp;
+            cpu.registers.set_hl(0xABCD);
+            cpu.registers.set_f(0xF0);
+
+            let cycles = cpu.step(&mut bus).unwrap();
+
+            assert_eq!(cpu.registers.sp, expected);
+            assert_eq!(cpu.registers.hl(), 0xABCD);
+            assert_eq!(cpu.registers.f(), flags);
+            assert_eq!(cpu.registers.pc, 0xC002);
+            assert_eq!(cycles, 16);
+            assert_eq!(cpu.total_cycles(), 16);
+        }
+    }
+
+    #[test]
+    fn executes_load_hl_from_sp_offset() {
+        let cases = [
+            (0x1234, 0x05, 0x1239, 0x00),
+            (0x1234, 0xFE, 0x1232, 0x30),
+            (0xFFFF, 0x01, 0x0000, 0x30),
+            (0x0000, 0xFF, 0xFFFF, 0x00),
+        ];
+
+        for (sp, offset, expected, flags) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[0xF8, offset]);
+
+            cpu.registers.sp = sp;
+            cpu.registers.set_hl(0xABCD);
+            cpu.registers.set_f(0xF0);
+
+            let cycles = cpu.step(&mut bus).unwrap();
+
+            assert_eq!(cpu.registers.hl(), expected);
+            assert_eq!(cpu.registers.sp, sp);
+            assert_eq!(cpu.registers.f(), flags);
+            assert_eq!(cpu.registers.pc, 0xC002);
+            assert_eq!(cycles, 12);
+            assert_eq!(cpu.total_cycles(), 12);
+        }
+    }
+    #[test]
+    fn arithmetic16_preserves_unrelated_registers() {
+        let program = [
+            0x03, // INC BC
+            0x1B, // DEC DE
+            0x39, // ADD HL, SP
+            0xE8, 0xFE, // ADD SP, -2
+            0xF8, 0x02, // LD HL, SP+2
+        ];
+
+        let (mut cpu, mut bus) = prepare_arithmetic16_test(&program);
+
+        cpu.registers.set_af(0xA5F0);
+        cpu.registers.set_bc(0x1111);
+        cpu.registers.set_de(0x2222);
+        cpu.registers.set_hl(0x4000);
+        cpu.registers.sp = 0x1234;
+
+        // INC BC
+        assert_eq!(cpu.step(&mut bus).unwrap(), 8);
+        assert_eq!(cpu.registers.bc(), 0x1112);
+        assert_eq!(cpu.registers.de(), 0x2222);
+        assert_eq!(cpu.registers.hl(), 0x4000);
+        assert_eq!(cpu.registers.sp, 0x1234);
+        assert_eq!(cpu.registers.f(), 0xF0);
+
+        // DEC DE
+        assert_eq!(cpu.step(&mut bus).unwrap(), 8);
+        assert_eq!(cpu.registers.de(), 0x2221);
+        assert_eq!(cpu.registers.bc(), 0x1112);
+        assert_eq!(cpu.registers.hl(), 0x4000);
+        assert_eq!(cpu.registers.sp, 0x1234);
+        assert_eq!(cpu.registers.f(), 0xF0);
+
+        // ADD HL, SP
+        assert_eq!(cpu.step(&mut bus).unwrap(), 8);
+        assert_eq!(cpu.registers.hl(), 0x5234);
+        assert_eq!(cpu.registers.sp, 0x1234);
+        assert_eq!(cpu.registers.f(), 0x80);
+
+        // ADD SP, -2
+        assert_eq!(cpu.step(&mut bus).unwrap(), 16);
+        assert_eq!(cpu.registers.sp, 0x1232);
+        assert_eq!(cpu.registers.hl(), 0x5234);
+        assert_eq!(cpu.registers.f(), 0x30);
+
+        // LD HL, SP+2
+        assert_eq!(cpu.step(&mut bus).unwrap(), 12);
+        assert_eq!(cpu.registers.hl(), 0x1234);
+        assert_eq!(cpu.registers.sp, 0x1232);
+        assert_eq!(cpu.registers.f(), 0x00);
+
+        assert_eq!(cpu.registers.a, 0xA5);
+        assert_eq!(cpu.registers.bc(), 0x1112);
+        assert_eq!(cpu.registers.de(), 0x2221);
+        assert_eq!(cpu.registers.pc, 0xC007);
+        assert_eq!(cpu.total_cycles(), 52);
     }
 }
