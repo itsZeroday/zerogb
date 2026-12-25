@@ -1,6 +1,6 @@
 //! SM83 instruction representation and opcode decoding.
 
-use super::registers::{Register8, Register16};
+use super::registers::{Register8, Register16, StackRegister};
 
 /// Register-based memory addressing modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,14 @@ pub enum Instruction {
     JumpRelative(Option<Condition>),
     JumpAbsoluteConditional(Condition),
     JumpHl,
+
+    Push(StackRegister),
+    Pop(StackRegister),
+
+    Call(Option<Condition>),
+    Return(Option<Condition>),
+
+    Restart(u16),
 }
 
 impl Instruction {
@@ -348,6 +356,49 @@ impl Instruction {
             // Jump to the address contained in HL.
             0xE9 => Some(Self::JumpHl),
 
+            // Stack pushes.
+            0xC5 | 0xD5 | 0xE5 | 0xF5 => {
+                let encoding = (opcode >> 4) & 0b11;
+
+                Some(Self::Push(StackRegister::from_encoding(encoding)?))
+            }
+
+            // Stack pops.
+            0xC1 | 0xD1 | 0xE1 | 0xF1 => {
+                let encoding = (opcode >> 4) & 0b11;
+
+                Some(Self::Pop(StackRegister::from_encoding(encoding)?))
+            }
+
+            // Subroutine calls.
+            0xCD => Some(Self::Call(None)),
+
+            0xC4 => Some(Self::Call(Some(Condition::NotZero))),
+
+            0xCC => Some(Self::Call(Some(Condition::Zero))),
+
+            0xD4 => Some(Self::Call(Some(Condition::NotCarry))),
+
+            0xDC => Some(Self::Call(Some(Condition::Carry))),
+
+            // Subroutine returns.
+            0xC9 => Some(Self::Return(None)),
+
+            0xC0 => Some(Self::Return(Some(Condition::NotZero))),
+
+            0xC8 => Some(Self::Return(Some(Condition::Zero))),
+
+            0xD0 => Some(Self::Return(Some(Condition::NotCarry))),
+
+            0xD8 => Some(Self::Return(Some(Condition::Carry))),
+
+            // Restart instructions.
+            0xC7 | 0xCF | 0xD7 | 0xDF | 0xE7 | 0xEF | 0xF7 | 0xFF => {
+                let address = u16::from(opcode & 0x38);
+
+                Some(Self::Restart(address))
+            }
+
             // Unsupported primary opcodes.
             _ => None,
         }
@@ -367,7 +418,7 @@ mod tests {
     fn rejects_unsupported_opcodes() {
         assert_eq!(Instruction::decode(0xD3), None);
         assert_eq!(Instruction::decode(0xCB), None);
-        assert_eq!(Instruction::decode(0xFF), None);
+        assert_eq!(Instruction::decode(0xD3), None);
     }
 
     #[test]
@@ -411,14 +462,13 @@ mod tests {
     fn decodes_absolute_jump() {
         assert_eq!(Instruction::decode(0xC3), Some(Instruction::JumpAbsolute));
     }
-
     #[test]
-    fn supports_exactly_two_hundred_five_primary_opcodes() {
+    fn supports_exactly_two_hundred_thirty_one_primary_opcodes() {
         let count = (0..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(count, 205);
+        assert_eq!(count, 231);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -882,5 +932,83 @@ mod tests {
     #[test]
     fn decodes_jump_hl() {
         assert_eq!(Instruction::decode(0xE9), Some(Instruction::JumpHl));
+    }
+    #[test]
+    fn decodes_all_stack_instructions() {
+        use crate::cpu::registers::StackRegister;
+
+        let cases = [
+            (0xC5, 0xC1, StackRegister::BC),
+            (0xD5, 0xD1, StackRegister::DE),
+            (0xE5, 0xE1, StackRegister::HL),
+            (0xF5, 0xF1, StackRegister::AF),
+        ];
+
+        for (push, pop, register) in cases {
+            assert_eq!(Instruction::decode(push), Some(Instruction::Push(register)));
+
+            assert_eq!(Instruction::decode(pop), Some(Instruction::Pop(register)));
+        }
+    }
+
+    #[test]
+    fn decodes_all_call_instructions() {
+        use super::Condition;
+
+        let cases = [
+            (0xCD, None),
+            (0xC4, Some(Condition::NotZero)),
+            (0xCC, Some(Condition::Zero)),
+            (0xD4, Some(Condition::NotCarry)),
+            (0xDC, Some(Condition::Carry)),
+        ];
+
+        for (opcode, condition) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Call(condition))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_all_return_instructions() {
+        use super::Condition;
+
+        let cases = [
+            (0xC9, None),
+            (0xC0, Some(Condition::NotZero)),
+            (0xC8, Some(Condition::Zero)),
+            (0xD0, Some(Condition::NotCarry)),
+            (0xD8, Some(Condition::Carry)),
+        ];
+
+        for (opcode, condition) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Return(condition))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_all_restart_instructions() {
+        let cases = [
+            (0xC7, 0x0000),
+            (0xCF, 0x0008),
+            (0xD7, 0x0010),
+            (0xDF, 0x0018),
+            (0xE7, 0x0020),
+            (0xEF, 0x0028),
+            (0xF7, 0x0030),
+            (0xFF, 0x0038),
+        ];
+
+        for (opcode, address) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Restart(address))
+            );
+        }
     }
 }

@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn stops_at_unsupported_opcode() {
-        let mut emulator = create_test_emulator(&[0x00, 0xFF]);
+        let mut emulator = create_test_emulator(&[0x00, 0xD3]);
 
         let result = emulator.run(10);
 
@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(
             result.stop_reason,
             StopReason::CpuError(CpuError::UnsupportedOpcode {
-                opcode: 0xFF,
+                opcode: 0xD3,
                 address: 0x0101,
             })
         );

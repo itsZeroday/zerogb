@@ -168,7 +168,33 @@ impl Cpu {
             }
         }
     }
+    /// Pushes a 16-bit value onto the stack.
+    ///
+    /// The high byte is written first as the stack grows downward.
+    fn push_word(&mut self, bus: &mut Bus, value: u16) {
+        let [low, high] = value.to_le_bytes();
 
+        self.registers.sp = self.registers.sp.wrapping_sub(1);
+
+        bus.write_byte(self.registers.sp, high);
+
+        self.registers.sp = self.registers.sp.wrapping_sub(1);
+
+        bus.write_byte(self.registers.sp, low);
+    }
+
+    /// Pops a little-endian 16-bit value from the stack.
+    fn pop_word(&mut self, bus: &Bus) -> u16 {
+        let low = bus.read_byte(self.registers.sp);
+
+        self.registers.sp = self.registers.sp.wrapping_add(1);
+
+        let high = bus.read_byte(self.registers.sp);
+
+        self.registers.sp = self.registers.sp.wrapping_add(1);
+
+        u16::from_le_bytes([low, high])
+    }
     /// Evaluates a condition against the current CPU flags.
     fn condition_met(&self, condition: Condition) -> bool {
         match condition {
@@ -491,6 +517,69 @@ impl Cpu {
 
                 4
             }
+            // Push a register pair onto the stack.
+            Instruction::Push(register) => {
+                let value = self.registers.read_stack(register);
+
+                self.push_word(bus, value);
+
+                16
+            }
+
+            // Pop a register pair from the stack.
+            Instruction::Pop(register) => {
+                let value = self.pop_word(bus);
+
+                self.registers.write_stack(register, value);
+
+                12
+            }
+            // Unconditional and conditional subroutine calls.
+            Instruction::Call(condition) => {
+                let address = self.fetch_word(bus);
+
+                let taken = match condition {
+                    Some(condition) => self.condition_met(condition),
+                    None => true,
+                };
+
+                if taken {
+                    let return_address = self.registers.pc;
+
+                    self.push_word(bus, return_address);
+
+                    self.registers.pc = address;
+
+                    24
+                } else {
+                    12
+                }
+            }
+            // Unconditional and conditional subroutine returns.
+            Instruction::Return(condition) => {
+                let taken = match condition {
+                    Some(condition) => self.condition_met(condition),
+                    None => true,
+                };
+
+                if taken {
+                    self.registers.pc = self.pop_word(bus);
+
+                    if condition.is_some() { 20 } else { 16 }
+                } else {
+                    8
+                }
+            }
+            // Call a fixed restart address.
+            Instruction::Restart(address) => {
+                let return_address = self.registers.pc;
+
+                self.push_word(bus, return_address);
+
+                self.registers.pc = address;
+
+                16
+            }
         };
 
         self.total_cycles += u64::from(cycles);
@@ -755,13 +844,13 @@ mod tests {
         let mut bus = create_test_bus();
         let mut cpu = Cpu::new();
 
-        bus.write_byte(0xC000, 0xFF);
+        bus.write_byte(0xC000, 0xD3);
         cpu.registers.pc = 0xC000;
 
         assert_eq!(
             cpu.step(&mut bus),
             Err(CpuError::UnsupportedOpcode {
-                opcode: 0xFF,
+                opcode: 0xD3,
                 address: 0xC000,
             })
         );
@@ -772,7 +861,7 @@ mod tests {
         let mut bus = create_test_bus();
         let mut cpu = Cpu::new();
 
-        bus.write_byte(0xC000, 0xFF);
+        bus.write_byte(0xC000, 0xD3);
         cpu.registers.pc = 0xC000;
 
         assert!(cpu.step(&mut bus).is_err());
@@ -785,7 +874,7 @@ mod tests {
         let mut cpu = Cpu::new();
 
         bus.write_byte(0xC000, 0x00);
-        bus.write_byte(0xC001, 0xFF);
+        bus.write_byte(0xC001, 0xD3);
 
         cpu.registers.pc = 0xC000;
 
@@ -2290,5 +2379,240 @@ mod tests {
         assert_eq!(bus.read_byte(0xC123), 0xAB);
         assert_eq!(cycles, 4);
         assert_eq!(cpu.total_cycles(), 4);
+    }
+    #[test]
+    fn pushes_and_pops_words_in_correct_byte_order() {
+        let (mut cpu, mut bus) = prepare_arithmetic16_test(&[]);
+
+        cpu.registers.sp = 0xD000;
+        cpu.registers.set_f(0xF0);
+
+        cpu.push_word(&mut bus, 0x1234);
+
+        assert_eq!(cpu.registers.sp, 0xCFFE);
+
+        assert_eq!(bus.read_byte(0xCFFE), 0x34);
+        assert_eq!(bus.read_byte(0xCFFF), 0x12);
+
+        let result = cpu.pop_word(&bus);
+
+        assert_eq!(result, 0x1234);
+        assert_eq!(cpu.registers.sp, 0xD000);
+        assert_eq!(cpu.registers.f(), 0xF0);
+    }
+    #[test]
+    fn stack_pointer_wraps_address_space() {
+        let (mut cpu, mut bus) = prepare_arithmetic16_test(&[]);
+
+        cpu.registers.sp = 0x0000;
+
+        cpu.push_word(&mut bus, 0x1234);
+
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+
+        assert_eq!(bus.read_byte(0xFFFE), 0x34);
+        assert_eq!(bus.read_byte(0xFFFF), 0x12);
+
+        let result = cpu.pop_word(&bus);
+
+        assert_eq!(result, 0x1234);
+        assert_eq!(cpu.registers.sp, 0x0000);
+    }
+    #[test]
+    fn executes_all_push_instructions() {
+        use super::registers::StackRegister;
+
+        let cases = [
+            (0xC5, StackRegister::BC),
+            (0xD5, StackRegister::DE),
+            (0xE5, StackRegister::HL),
+            (0xF5, StackRegister::AF),
+        ];
+
+        for (opcode, register) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode]);
+
+            cpu.registers.sp = 0xD000;
+            cpu.registers.set_f(0xF0);
+
+            cpu.registers.write_stack(register, 0xABCD);
+
+            let expected = cpu.registers.read_stack(register);
+            let flags = cpu.registers.f();
+
+            assert_eq!(cpu.step(&mut bus).unwrap(), 16);
+
+            assert_eq!(cpu.registers.sp, 0xCFFE);
+            assert_eq!(bus.read_word(0xCFFE), expected);
+
+            assert_eq!(cpu.registers.read_stack(register), expected);
+
+            assert_eq!(cpu.registers.f(), flags);
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 16);
+        }
+    }
+    #[test]
+    fn executes_all_pop_instructions() {
+        use super::registers::StackRegister;
+
+        let cases = [
+            (0xC1, StackRegister::BC, 0xABCD),
+            (0xD1, StackRegister::DE, 0xABCD),
+            (0xE1, StackRegister::HL, 0xABCD),
+            (0xF1, StackRegister::AF, 0xABC0),
+        ];
+
+        for (opcode, register, expected) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode]);
+
+            cpu.registers.sp = 0xCFFE;
+            cpu.registers.set_f(0xF0);
+
+            bus.write_word(0xCFFE, 0xABCD);
+
+            assert_eq!(cpu.step(&mut bus).unwrap(), 12);
+
+            assert_eq!(cpu.registers.sp, 0xD000);
+
+            assert_eq!(cpu.registers.read_stack(register), expected);
+
+            if register != StackRegister::AF {
+                assert_eq!(cpu.registers.f(), 0xF0);
+            } else {
+                assert_eq!(cpu.registers.f(), 0xC0);
+            }
+
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 12);
+        }
+    }
+    #[test]
+    fn executes_all_call_instructions() {
+        let cases = [
+            (0xCD, None),
+            (0xC4, Some((0x80, false))),
+            (0xCC, Some((0x80, true))),
+            (0xD4, Some((0x10, false))),
+            (0xDC, Some((0x10, true))),
+        ];
+
+        for (opcode, condition) in cases {
+            for combination in 0..16u8 {
+                let flags = combination << 4;
+
+                let taken = match condition {
+                    Some((mask, required)) => ((flags & mask) != 0) == required,
+
+                    None => true,
+                };
+
+                let program = [opcode, 0x34, 0x12];
+
+                let (mut cpu, mut bus) = prepare_arithmetic16_test(&program);
+
+                cpu.registers.sp = 0xD000;
+                cpu.registers.set_f(flags);
+
+                bus.write_word(0xCFFE, 0xBEEF);
+
+                let cycles = cpu.step(&mut bus).unwrap();
+
+                if taken {
+                    assert_eq!(cpu.registers.pc, 0x1234);
+                    assert_eq!(cpu.registers.sp, 0xCFFE);
+                    assert_eq!(bus.read_word(0xCFFE), 0xC003);
+                    assert_eq!(cycles, 24);
+                } else {
+                    assert_eq!(cpu.registers.pc, 0xC003);
+                    assert_eq!(cpu.registers.sp, 0xD000);
+                    assert_eq!(bus.read_word(0xCFFE), 0xBEEF);
+                    assert_eq!(cycles, 12);
+                }
+
+                assert_eq!(cpu.registers.f(), flags);
+
+                assert_eq!(cpu.total_cycles(), u64::from(cycles));
+            }
+        }
+    }
+    #[test]
+    fn executes_all_return_instructions() {
+        let cases = [
+            (0xC9, None),
+            (0xC0, Some((0x80, false))),
+            (0xC8, Some((0x80, true))),
+            (0xD0, Some((0x10, false))),
+            (0xD8, Some((0x10, true))),
+        ];
+
+        for (opcode, condition) in cases {
+            for combination in 0..16u8 {
+                let flags = combination << 4;
+
+                let taken = match condition {
+                    Some((mask, required)) => ((flags & mask) != 0) == required,
+
+                    None => true,
+                };
+
+                let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode]);
+
+                cpu.registers.sp = 0xCFFE;
+                cpu.registers.set_f(flags);
+
+                bus.write_word(0xCFFE, 0x1234);
+
+                let cycles = cpu.step(&mut bus).unwrap();
+
+                if taken {
+                    assert_eq!(cpu.registers.pc, 0x1234);
+                    assert_eq!(cpu.registers.sp, 0xD000);
+
+                    let expected_cycles = if condition.is_some() { 20 } else { 16 };
+
+                    assert_eq!(cycles, expected_cycles);
+                } else {
+                    assert_eq!(cpu.registers.pc, 0xC001);
+                    assert_eq!(cpu.registers.sp, 0xCFFE);
+                    assert_eq!(cycles, 8);
+                }
+
+                assert_eq!(bus.read_word(0xCFFE), 0x1234);
+                assert_eq!(cpu.registers.f(), flags);
+
+                assert_eq!(cpu.total_cycles(), u64::from(cycles));
+            }
+        }
+    }
+    #[test]
+    fn executes_all_restart_instructions() {
+        let cases = [
+            (0xC7, 0x0000),
+            (0xCF, 0x0008),
+            (0xD7, 0x0010),
+            (0xDF, 0x0018),
+            (0xE7, 0x0020),
+            (0xEF, 0x0028),
+            (0xF7, 0x0030),
+            (0xFF, 0x0038),
+        ];
+
+        for (opcode, address) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode]);
+
+            cpu.registers.sp = 0xD000;
+            cpu.registers.set_f(0xF0);
+
+            assert_eq!(cpu.step(&mut bus).unwrap(), 16);
+
+            assert_eq!(cpu.registers.pc, address);
+            assert_eq!(cpu.registers.sp, 0xCFFE);
+
+            assert_eq!(bus.read_word(0xCFFE), 0xC001);
+
+            assert_eq!(cpu.registers.f(), 0xF0);
+            assert_eq!(cpu.total_cycles(), 16);
+        }
     }
 }

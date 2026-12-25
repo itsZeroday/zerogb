@@ -59,6 +59,26 @@ impl Register16 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackRegister {
+    BC,
+    DE,
+    HL,
+    AF,
+}
+
+impl StackRegister {
+    pub fn from_encoding(encoding: u8) -> Option<Self> {
+        match encoding {
+            0 => Some(Self::BC),
+            1 => Some(Self::DE),
+            2 => Some(Self::HL),
+            3 => Some(Self::AF),
+            _ => None,
+        }
+    }
+}
+
 /// The programmer-visible registers of the SM83 CPU.
 #[derive(Debug, Default)]
 pub struct Registers {
@@ -209,6 +229,26 @@ impl Registers {
             Register16::DE => self.set_de(value),
             Register16::HL => self.set_hl(value),
             Register16::SP => self.sp = value,
+        }
+    }
+
+    /// Reads a 16-bit stack register pair.
+    pub fn read_stack(&self, register: StackRegister) -> u16 {
+        match register {
+            StackRegister::BC => self.bc(),
+            StackRegister::DE => self.de(),
+            StackRegister::HL => self.hl(),
+            StackRegister::AF => self.af(),
+        }
+    }
+
+    /// Writes a 16-bit stack register pair.
+    pub fn write_stack(&mut self, register: StackRegister, value: u16) {
+        match register {
+            StackRegister::BC => self.set_bc(value),
+            StackRegister::DE => self.set_de(value),
+            StackRegister::HL => self.set_hl(value),
+            StackRegister::AF => self.set_af(value),
         }
     }
 }
@@ -657,5 +697,63 @@ mod tests {
         for encoding in 4..=u8::MAX {
             assert_eq!(Register16::from_encoding(encoding), None);
         }
+    }
+    #[test]
+    fn decodes_stack_register_encodings() {
+        use super::StackRegister;
+
+        assert_eq!(StackRegister::from_encoding(0), Some(StackRegister::BC));
+
+        assert_eq!(StackRegister::from_encoding(1), Some(StackRegister::DE));
+
+        assert_eq!(StackRegister::from_encoding(2), Some(StackRegister::HL));
+
+        assert_eq!(StackRegister::from_encoding(3), Some(StackRegister::AF));
+    }
+
+    #[test]
+    fn rejects_invalid_stack_register_encodings() {
+        use super::StackRegister;
+
+        for encoding in 4..=u8::MAX {
+            assert_eq!(StackRegister::from_encoding(encoding), None);
+        }
+    }
+
+    #[test]
+    fn reads_all_stack_register_pairs() {
+        use super::StackRegister;
+
+        let mut registers = Registers::new();
+
+        registers.set_bc(0x1234);
+        registers.set_de(0x5678);
+        registers.set_hl(0x9ABC);
+        registers.set_af(0xDEF0);
+
+        assert_eq!(registers.read_stack(StackRegister::BC), 0x1234);
+
+        assert_eq!(registers.read_stack(StackRegister::DE), 0x5678);
+
+        assert_eq!(registers.read_stack(StackRegister::HL), 0x9ABC);
+
+        assert_eq!(registers.read_stack(StackRegister::AF), 0xDEF0);
+    }
+
+    #[test]
+    fn writes_stack_register_pairs_and_masks_flags() {
+        use super::StackRegister;
+
+        let mut registers = Registers::new();
+
+        registers.write_stack(StackRegister::BC, 0x1234);
+        registers.write_stack(StackRegister::DE, 0x5678);
+        registers.write_stack(StackRegister::HL, 0x9ABC);
+        registers.write_stack(StackRegister::AF, 0xABCD);
+
+        assert_eq!(registers.bc(), 0x1234);
+        assert_eq!(registers.de(), 0x5678);
+        assert_eq!(registers.hl(), 0x9ABC);
+        assert_eq!(registers.af(), 0xABC0);
     }
 }

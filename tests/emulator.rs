@@ -13,7 +13,7 @@ fn create_test_emulator() -> Emulator {
 
     rom[0x016E] = 0x3E;
     rom[0x016F] = 0x42;
-    rom[0x0170] = 0xFF;
+    rom[0x0170] = 0xD3;
 
     let cartridge = Cartridge::new(rom).unwrap();
 
@@ -46,7 +46,7 @@ fn reports_execution_failure_after_jump() {
     assert_eq!(
         result.stop_reason,
         StopReason::CpuError(CpuError::UnsupportedOpcode {
-            opcode: 0xFF,
+            opcode: 0xD3,
             address: 0x0170,
         })
     );
@@ -662,4 +662,91 @@ fn executes_mixed_jump_program() {
     assert_eq!(cpu.registers.pc, 0x0110);
     assert_eq!(cpu.registers.f(), 0x80);
     assert_eq!(cpu.total_cycles(), 48);
+}
+#[test]
+fn executes_nested_subroutine_calls() {
+    let program = [
+        0x31, 0x00, 0xD0, // 0100: LD SP, 0xD000
+        0x01, 0x34, 0x12, // 0103: LD BC, 0x1234
+        0xCD, 0x10, 0x01, // 0106: CALL 0x0110
+        0x00, // 0109: NOP
+        0xD3, // 010A
+        0xD3, // 010B
+        0xD3, // 010C
+        0xD3, // 010D
+        0xD3, // 010E
+        0xD3, // 010F
+        0xC5, // 0110: PUSH BC
+        0x01, 0xCD, 0xAB, // 0111: LD BC, 0xABCD
+        0xCD, 0x1B, 0x01, // 0114: CALL 0x011B
+        0xC1, // 0117: POP BC
+        0xC9, // 0118: RET
+        0xD3, // 0119
+        0xD3, // 011A
+        0x03, // 011B: INC BC
+        0xC9, // 011C: RET
+    ];
+
+    let mut emulator = prepare_arithmetic16_emulator(&program);
+
+    let result = emulator.run(11);
+
+    assert_eq!(result.instructions, 11);
+    assert_eq!(result.cycles, 156);
+
+    assert!(matches!(
+        result.stop_reason,
+        zerogb::emulator::StopReason::InstructionLimit
+    ));
+
+    let cpu = emulator.cpu();
+
+    assert_eq!(cpu.registers.bc(), 0x1234);
+    assert_eq!(cpu.registers.sp, 0xD000);
+    assert_eq!(cpu.registers.pc, 0x010A);
+    assert_eq!(cpu.registers.f(), 0x80);
+    assert_eq!(cpu.total_cycles(), 156);
+}
+#[test]
+fn executes_restart_subroutine() {
+    let mut rom = vec![0; 0x8000];
+
+    rom[0x014D] = 0xE7;
+
+    // Main program at the cartridge entry point.
+    rom[0x0100..0x0105].copy_from_slice(&[
+        0x31, 0x00, 0xD0, // LD SP, 0xD000
+        0xEF, // RST 0x28
+        0x00, // NOP
+    ]);
+
+    // Subroutine at restart vector 0x0028.
+    rom[0x0028..0x002B].copy_from_slice(&[
+        0x3E, 0x42, // LD A, 0x42
+        0xC9, // RET
+    ]);
+
+    let cartridge = zerogb::cartridge::Cartridge::new(rom).unwrap();
+
+    let mut emulator = zerogb::emulator::Emulator::new(cartridge, zerogb::model::Model::Cgb);
+
+    let result = emulator.run(5);
+
+    assert_eq!(result.instructions, 5);
+    assert_eq!(result.cycles, 56);
+
+    assert!(matches!(
+        result.stop_reason,
+        zerogb::emulator::StopReason::InstructionLimit
+    ));
+
+    let cpu = emulator.cpu();
+
+    assert_eq!(cpu.registers.a, 0x42);
+    assert_eq!(cpu.registers.sp, 0xD000);
+    assert_eq!(cpu.registers.pc, 0x0105);
+    assert_eq!(cpu.registers.f(), 0x80);
+    assert_eq!(cpu.total_cycles(), 56);
+
+    assert_eq!(emulator.bus().read_word(0xCFFE), 0x0104);
 }

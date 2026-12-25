@@ -93,13 +93,13 @@ fn stops_at_first_unsupported_cartridge_instruction() {
     assert_eq!(cpu.step(&mut bus), Ok(4));
     assert_eq!(cpu.step(&mut bus), Ok(16));
 
-    bus.write_byte(0xC000, 0xFF);
+    bus.write_byte(0xC000, 0xD3);
     cpu.registers.pc = 0xC000;
 
     assert_eq!(
         cpu.step(&mut bus),
         Err(CpuError::UnsupportedOpcode {
-            opcode: 0xFF,
+            opcode: 0xD3,
             address: 0xC000,
         })
     );
