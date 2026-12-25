@@ -3,6 +3,7 @@
 use crate::bus::Bus;
 use crate::cartridge::Cartridge;
 use crate::cpu::Cpu;
+use crate::cpu::StepKind;
 use crate::cpu::error::CpuError;
 use crate::model::Model;
 
@@ -56,46 +57,54 @@ impl Emulator {
         &self.bus
     }
 
-    /// Executes one CPU instruction.
+    /// Advances the CPU by one instruction, interrupt,
+    /// or idle event and returns the consumed T-cycles.
     pub fn step(&mut self) -> Result<u32, CpuError> {
         self.cpu.step(&mut self.bus)
     }
 
-    /// Executes up to the specified number of instructions.
+    /// Runs the emulator for a bounded number of CPU steps.
+    ///
+    /// CPU steps may represent instructions, interrupt servicing,
+    /// or idle events. Only actual instructions are counted in
+    /// the returned instruction total.
     pub fn run(&mut self, instruction_limit: u64) -> RunResult {
-        let mut instructions = 0;
-        let mut cycles = 0;
+        let mut result = RunResult {
+            instructions: 0,
+            cycles: 0,
+            stop_reason: StopReason::InstructionLimit,
+        };
 
-        while instructions < instruction_limit {
-            match self.step() {
-                Ok(consumed) => {
-                    instructions += 1;
-                    cycles += u64::from(consumed);
+        for _ in 0..instruction_limit {
+            match self.cpu.step_event(&mut self.bus) {
+                Ok(step) => {
+                    result.cycles += u64::from(step.cycles);
+
+                    if step.kind == StepKind::Instruction {
+                        result.instructions += 1;
+                    }
                 }
 
                 Err(error) => {
-                    return RunResult {
-                        instructions,
-                        cycles,
-                        stop_reason: StopReason::CpuError(error),
-                    };
+                    result.stop_reason = StopReason::CpuError(error);
+
+                    break;
                 }
             }
         }
 
-        RunResult {
-            instructions,
-            cycles,
-            stop_reason: StopReason::InstructionLimit,
-        }
+        result
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn create_test_emulator(program: &[u8]) -> Emulator {
         let mut rom = vec![0; 32 * 1024];
+
+        rom[0x014D] = 0xE7;
 
         let start = 0x0100;
         let end = start + program.len();

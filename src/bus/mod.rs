@@ -76,6 +76,16 @@ impl Bus {
         u16::from_le_bytes([low, high])
     }
 
+    /// Requests one or more hardware interrupts.
+    pub fn request_interrupt(&mut self, mask: u8) {
+        self.interrupt_flags |= mask & 0x1F;
+    }
+
+    /// Acknowledges one or more interrupt requests.
+    pub fn acknowledge_interrupt(&mut self, mask: u8) {
+        self.interrupt_flags &= !(mask & 0x1F);
+    }
+
     /// Writes a 16-bit little-endian value to memory.
     pub fn write_word(&mut self, address: u16, value: u16) {
         let [low, high] = value.to_le_bytes();
@@ -466,5 +476,32 @@ mod tests {
         bus.write_word(0xE123, 0xCAFE);
 
         assert_eq!(bus.read_word(0xC123), 0xCAFE);
+    }
+    #[test]
+    fn requests_and_acknowledges_interrupts() {
+        let mut rom = vec![0; 32 * 1024];
+        rom[0x014D] = 0xE7;
+
+        let cartridge = crate::cartridge::Cartridge::new(rom).unwrap();
+        let mut bus = Bus::new(cartridge);
+
+        bus.write_byte(0xFFFF, 0x1F);
+        bus.write_byte(0xFF0F, 0x00);
+
+        bus.request_interrupt(0xE5);
+
+        assert_eq!(bus.read_byte(0xFF0F), 0xE5);
+        assert_eq!(bus.pending_interrupts(), 0x05);
+
+        bus.acknowledge_interrupt(0x04);
+
+        assert_eq!(bus.read_byte(0xFF0F), 0xE1);
+        assert_eq!(bus.pending_interrupts(), 0x01);
+
+        bus.acknowledge_interrupt(0x01);
+
+        assert_eq!(bus.read_byte(0xFF0F), 0xE0);
+        assert_eq!(bus.pending_interrupts(), 0x00);
+        assert_eq!(bus.read_byte(0xFFFF), 0x1F);
     }
 }

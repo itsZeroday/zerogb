@@ -140,6 +140,12 @@ pub enum Instruction {
     ComplementAccumulator,
     SetCarryFlag,
     ComplementCarryFlag,
+
+    DisableInterrupts,
+    EnableInterrupts,
+    ReturnFromInterrupt,
+    Halt,
+    Stop,
 }
 
 impl Instruction {
@@ -209,7 +215,7 @@ impl Instruction {
             0x36 => Some(Self::StoreImmediateToHl),
 
             // HALT remains unsupported.
-            0x76 => None,
+            0x76 => Some(Self::Halt),
 
             // Register and indirect HL loads.
             0x40..=0x7F => {
@@ -428,6 +434,12 @@ impl Instruction {
             0x37 => Some(Self::SetCarryFlag),
             0x3F => Some(Self::ComplementCarryFlag),
 
+            // CPU control and interrupt instructions.
+            0xF3 => Some(Self::DisableInterrupts),
+            0xFB => Some(Self::EnableInterrupts),
+            0xD9 => Some(Self::ReturnFromInterrupt),
+            0x10 => Some(Self::Stop),
+
             // Unsupported primary opcodes.
             _ => None,
         }
@@ -492,12 +504,12 @@ mod tests {
         assert_eq!(Instruction::decode(0xC3), Some(Instruction::JumpAbsolute));
     }
     #[test]
-    fn supports_exactly_two_hundred_thirty_nine_primary_opcodes() {
+    fn supports_exactly_two_hundred_forty_four_primary_opcodes() {
         let count = (0..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(count, 239);
+        assert_eq!(count, 244);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -548,10 +560,8 @@ mod tests {
     }
 
     #[test]
-    fn excludes_halt_from_load_matrix() {
-        for opcode in 0x40u8..=0x7F {
-            assert_eq!(Instruction::decode(opcode).is_some(), opcode != 0x76);
-        }
+    fn decodes_halt_instead_of_register_load() {
+        assert_eq!(Instruction::decode(0x76), Some(Instruction::Halt));
     }
     #[test]
     fn decodes_all_indirect_hl_loads() {
@@ -1066,6 +1076,20 @@ mod tests {
             (0x2F, Instruction::ComplementAccumulator),
             (0x37, Instruction::SetCarryFlag),
             (0x3F, Instruction::ComplementCarryFlag),
+        ];
+
+        for (opcode, instruction) in cases {
+            assert_eq!(Instruction::decode(opcode), Some(instruction));
+        }
+    }
+    #[test]
+    fn decodes_all_cpu_control_instructions() {
+        let cases = [
+            (0x10, Instruction::Stop),
+            (0x76, Instruction::Halt),
+            (0xD9, Instruction::ReturnFromInterrupt),
+            (0xF3, Instruction::DisableInterrupts),
+            (0xFB, Instruction::EnableInterrupts),
         ];
 
         for (opcode, instruction) in cases {

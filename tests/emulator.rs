@@ -815,3 +815,98 @@ fn executes_rotation_and_flag_program() {
     assert_eq!(cpu.registers.pc, 0x0109);
     assert_eq!(cpu.total_cycles(), 36);
 }
+#[test]
+fn halted_cpu_does_not_count_idle_cycles_as_instructions() {
+    use zerogb::cpu::CpuState;
+
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+    rom[0x0100] = 0x76; // HALT
+    rom[0x0101] = 0x00; // NOP
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(5);
+
+    assert_eq!(result.instructions, 1);
+    assert_eq!(result.cycles, 20);
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.cpu().state(), CpuState::Halted);
+    assert_eq!(emulator.cpu().registers.pc, 0x0101);
+    assert_eq!(emulator.cpu().total_cycles(), 20);
+}
+#[test]
+fn stopped_cpu_does_not_advance_time_or_instructions() {
+    use zerogb::cpu::CpuState;
+
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+    rom[0x0100] = 0x10; // STOP
+    rom[0x0101] = 0x00; // Padding byte
+    rom[0x0102] = 0x00; // NOP
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(5);
+
+    assert_eq!(result.instructions, 1);
+    assert_eq!(result.cycles, 4);
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.cpu().state(), CpuState::Stopped);
+    assert_eq!(emulator.cpu().registers.pc, 0x0102);
+    assert_eq!(emulator.cpu().total_cycles(), 4);
+}
+
+#[test]
+fn executes_interrupt_and_returns_to_main_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+
+    // VBlank interrupt handler.
+    rom[0x0040] = 0xD9; // RETI
+
+    let program = [
+        0x31, 0x00, 0xD0, // LD SP, $D000
+        0x3E, 0x01, // LD A, $01
+        0xEA, 0xFF, 0xFF, // LD ($FFFF), A
+        0xE0, 0x0F, // LDH ($FF0F), A
+        0xFB, // EI
+        0x00, // NOP
+        0x00, // NOP
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(9);
+
+    assert_eq!(result.instructions, 8);
+    assert_eq!(result.cycles, 96);
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.cpu().registers.pc, 0x010D);
+    assert_eq!(emulator.cpu().registers.sp, 0xD000);
+    assert_eq!(emulator.cpu().registers.a, 0x01);
+
+    assert!(emulator.cpu().ime());
+    assert!(!emulator.cpu().ime_enable_pending());
+
+    assert_eq!(emulator.bus().read_byte(0xFFFF), 0x01);
+    assert_eq!(emulator.bus().read_byte(0xFF0F), 0xE0);
+    assert_eq!(emulator.bus().pending_interrupts(), 0);
+
+    assert_eq!(emulator.bus().read_word(0xCFFE), 0x010C);
+    assert_eq!(emulator.cpu().total_cycles(), 96);
+}

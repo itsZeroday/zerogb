@@ -15,10 +15,37 @@ use instructions::{
 };
 use registers::{Flag, Registers};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CpuState {
+    #[default]
+    Running,
+    Halted,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Instruction,
+    Interrupt,
+    HaltIdle,
+    StopIdle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuStep {
+    pub cycles: u32,
+    pub kind: StepKind,
+}
+
 #[derive(Debug, Default)]
 pub struct Cpu {
     pub registers: Registers,
     total_cycles: u64,
+
+    ime: bool,
+    ime_enable_pending: bool,
+    state: CpuState,
+    halt_bug: bool,
 }
 
 impl Cpu {
@@ -75,6 +102,30 @@ impl Cpu {
     /// Returns the cumulative number of executed T-cycles.
     pub fn total_cycles(&self) -> u64 {
         self.total_cycles
+    }
+    /// Returns whether interrupt servicing is enabled.
+    pub fn ime(&self) -> bool {
+        self.ime
+    }
+
+    /// Returns the current CPU execution state.
+    pub fn state(&self) -> CpuState {
+        self.state
+    }
+
+    /// Returns whether a delayed EI operation is pending.
+    pub fn ime_enable_pending(&self) -> bool {
+        self.ime_enable_pending
+    }
+
+    /// Explicitly resumes a stopped CPU.
+    ///
+    /// Temporary interface until hardware-driven STOP
+    /// wake-up behavior is implemented.
+    pub fn wake_from_stop(&mut self) {
+        if self.state == CpuState::Stopped {
+            self.state = CpuState::Running;
+        }
     }
 
     /// Resolves an indirect addressing mode.
@@ -207,13 +258,89 @@ impl Cpu {
             Condition::Carry => self.registers.flag(Flag::Carry),
         }
     }
+    /// Services the highest-priority pending interrupt.
+    fn service_interrupt(&mut self, bus: &mut Bus, pending: u8) -> CpuStep {
+        let index = pending.trailing_zeros();
 
+        let mask = 1u8 << index;
+
+        let vector = 0x0040 + (index as u16) * 8;
+
+        self.ime = false;
+        self.ime_enable_pending = false;
+        self.state = CpuState::Running;
+
+        let return_address = if self.halt_bug {
+            self.halt_bug = false;
+
+            self.registers.pc.wrapping_sub(1)
+        } else {
+            self.registers.pc
+        };
+
+        bus.acknowledge_interrupt(mask);
+
+        self.push_word(bus, return_address);
+
+        self.registers.pc = vector;
+
+        self.total_cycles += 20;
+
+        CpuStep {
+            cycles: 20,
+            kind: StepKind::Interrupt,
+        }
+    }
     /// Fetches, decodes, and executes one instruction.
     ///
     /// Returns the number of T-cycles consumed.
     pub fn step(&mut self, bus: &mut Bus) -> Result<u32, CpuError> {
+        Ok(self.step_event(bus)?.cycles)
+    }
+
+    /// Advances the CPU by one instruction, interrupt,
+    /// or idle event.
+    pub fn step_event(&mut self, bus: &mut Bus) -> Result<CpuStep, CpuError> {
+        // STOP suspends the CPU clock.
+        if self.state == CpuState::Stopped {
+            return Ok(CpuStep {
+                cycles: 0,
+                kind: StepKind::StopIdle,
+            });
+        }
+
+        let pending = bus.pending_interrupts();
+
+        // Wait for an enabled interrupt while halted.
+        if self.state == CpuState::Halted {
+            if pending == 0 {
+                self.total_cycles += 4;
+
+                return Ok(CpuStep {
+                    cycles: 4,
+                    kind: StepKind::HaltIdle,
+                });
+            }
+
+            self.state = CpuState::Running;
+        }
+
+        // Service interrupts before fetching an opcode.
+        if self.ime && pending != 0 {
+            return Ok(self.service_interrupt(bus, pending));
+        }
+
+        // Capture a previously scheduled EI.
+        let enable_ime_after_instruction = self.ime_enable_pending;
+
         let address = self.registers.pc;
         let opcode = self.fetch_byte(bus);
+
+        // Suppress the next opcode PC increment
+        // when the HALT bug is active.
+        if self.halt_bug {
+            self.registers.pc = address;
+        }
 
         let instruction = match Instruction::decode(opcode) {
             Some(instruction) => instruction,
@@ -224,6 +351,8 @@ impl Cpu {
                 return Err(CpuError::UnsupportedOpcode { opcode, address });
             }
         };
+
+        self.halt_bug = false;
 
         let cycles = match instruction {
             // No operation.
@@ -632,11 +761,69 @@ impl Cpu {
 
                 4
             }
+
+            // Disable interrupts immediately.
+            Instruction::DisableInterrupts => {
+                self.ime = false;
+                self.ime_enable_pending = false;
+
+                4
+            }
+
+            // Schedule interrupt enabling.
+            Instruction::EnableInterrupts => {
+                if !self.ime {
+                    self.ime_enable_pending = true;
+                }
+
+                4
+            }
+
+            // Return from an interrupt handler.
+            Instruction::ReturnFromInterrupt => {
+                self.registers.pc = self.pop_word(bus);
+
+                self.ime = true;
+                self.ime_enable_pending = false;
+
+                16
+            }
+
+            // Suspend execution until an enabled
+            // interrupt becomes pending.
+            Instruction::Halt => {
+                if !self.ime && bus.pending_interrupts() != 0 {
+                    self.halt_bug = true;
+                } else {
+                    self.state = CpuState::Halted;
+                }
+
+                4
+            }
+
+            // Provisional STOP implementation.
+            Instruction::Stop => {
+                let _padding = self.fetch_byte(bus);
+
+                self.state = CpuState::Stopped;
+
+                4
+            }
         };
+
+        // Complete a previously scheduled EI after
+        // the following instruction has executed.
+        if enable_ime_after_instruction && self.ime_enable_pending {
+            self.ime = true;
+            self.ime_enable_pending = false;
+        }
 
         self.total_cycles += u64::from(cycles);
 
-        Ok(cycles)
+        Ok(CpuStep {
+            cycles,
+            kind: StepKind::Instruction,
+        })
     }
 }
 
@@ -2790,5 +2977,349 @@ mod tests {
             assert_eq!(cpu.registers.pc, 0xC001);
             assert_eq!(cpu.total_cycles(), 4);
         }
+    }
+    fn prepare_cpu_control_test(program: &[u8]) -> (Cpu, Bus) {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x00);
+
+        for (offset, &byte) in program.iter().enumerate() {
+            bus.write_byte(0xC000 + offset as u16, byte);
+        }
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.sp = 0xD000;
+
+        bus.write_byte(0xFFFF, 0x00);
+        bus.write_byte(0xFF0F, 0x00);
+
+        (cpu, bus)
+    }
+    #[test]
+    fn initializes_cpu_control_state() {
+        let cpu = Cpu::post_boot(Model::Cgb, 0x00);
+
+        assert_eq!(cpu.state(), super::CpuState::Running);
+        assert!(!cpu.ime());
+        assert!(!cpu.ime_enable_pending());
+        assert_eq!(cpu.total_cycles(), 0);
+    }
+    #[test]
+    fn enables_interrupts_after_following_instruction() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0xFB, 0x00, 0x00]);
+
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        // EI
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(!cpu.ime());
+        assert!(cpu.ime_enable_pending());
+        assert_eq!(cpu.registers.pc, 0xC001);
+
+        // NOP
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(cpu.ime());
+        assert!(!cpu.ime_enable_pending());
+        assert_eq!(cpu.registers.pc, 0xC002);
+
+        // Interrupt servicing.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Interrupt);
+        assert_eq!(step.cycles, 20);
+        assert_eq!(cpu.registers.pc, 0x0040);
+        assert_eq!(cpu.registers.sp, 0xCFFE);
+        assert_eq!(bus.read_word(0xCFFE), 0xC002);
+        assert!(!cpu.ime());
+        assert_eq!(bus.pending_interrupts(), 0);
+        assert_eq!(cpu.total_cycles(), 28);
+    }
+    #[test]
+    fn disables_interrupts_and_cancels_pending_enable() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[
+            0xFB, // EI
+            0xF3, // DI
+            0x00, // NOP
+            0xFB, // EI
+            0x00, // NOP
+            0xF3, // DI
+        ]);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(cpu.ime_enable_pending());
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(!cpu.ime());
+        assert!(!cpu.ime_enable_pending());
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(!cpu.ime());
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(cpu.ime());
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(!cpu.ime());
+        assert!(!cpu.ime_enable_pending());
+        assert_eq!(cpu.total_cycles(), 24);
+    }
+    #[test]
+    fn consecutive_ei_instructions_do_not_delay_enable_again() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0xFB, 0xFB, 0x00]);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(!cpu.ime());
+        assert!(cpu.ime_enable_pending());
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(cpu.ime());
+        assert!(!cpu.ime_enable_pending());
+
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert_eq!(cpu.total_cycles(), 8);
+    }
+    #[test]
+    fn services_all_interrupt_vectors() {
+        let cases = [
+            (0x01, 0x0040),
+            (0x02, 0x0048),
+            (0x04, 0x0050),
+            (0x08, 0x0058),
+            (0x10, 0x0060),
+        ];
+
+        for (mask, vector) in cases {
+            let (mut cpu, mut bus) = prepare_cpu_control_test(&[0x00]);
+
+            cpu.ime = true;
+
+            bus.write_byte(0xFFFF, mask);
+            bus.request_interrupt(mask);
+
+            let step = cpu.step_event(&mut bus).unwrap();
+
+            assert_eq!(step.kind, super::StepKind::Interrupt);
+            assert_eq!(step.cycles, 20);
+            assert_eq!(cpu.registers.pc, vector);
+            assert_eq!(cpu.registers.sp, 0xCFFE);
+            assert_eq!(bus.read_word(0xCFFE), 0xC000);
+            assert_eq!(bus.pending_interrupts(), 0);
+            assert_eq!(bus.read_byte(0xFFFF), mask);
+            assert!(!cpu.ime());
+            assert_eq!(cpu.total_cycles(), 20);
+        }
+    }
+    #[test]
+    fn services_highest_priority_enabled_interrupt() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0x00]);
+
+        cpu.ime = true;
+
+        // Enable Timer and Joypad interrupts.
+        bus.write_byte(0xFFFF, 0x14);
+
+        // Request VBlank, Timer, and Joypad interrupts.
+        bus.request_interrupt(0x15);
+
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Interrupt);
+        assert_eq!(step.cycles, 20);
+
+        // Timer has priority over Joypad.
+        assert_eq!(cpu.registers.pc, 0x0050);
+
+        // VBlank and Joypad requests remain.
+        assert_eq!(bus.read_byte(0xFF0F), 0xF1);
+
+        // Only Joypad is both requested and enabled.
+        assert_eq!(bus.pending_interrupts(), 0x10);
+
+        assert!(!cpu.ime());
+    }
+    #[test]
+    fn executes_return_from_interrupt() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0xD9]);
+
+        cpu.registers.sp = 0xCFFE;
+
+        bus.write_word(0xCFFE, 0x1234);
+
+        let original_af = cpu.registers.af();
+
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 16);
+        assert_eq!(cpu.registers.pc, 0x1234);
+        assert_eq!(cpu.registers.sp, 0xD000);
+        assert_eq!(cpu.registers.af(), original_af);
+        assert!(cpu.ime());
+        assert!(!cpu.ime_enable_pending());
+        assert_eq!(cpu.total_cycles(), 16);
+    }
+    #[test]
+    fn halt_wakes_without_servicing_when_ime_disabled() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0x76, 0x00]);
+
+        // HALT
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 4);
+        assert_eq!(cpu.state(), super::CpuState::Halted);
+        assert_eq!(cpu.registers.pc, 0xC001);
+
+        // Idle while halted.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::HaltIdle);
+        assert_eq!(step.cycles, 4);
+        assert_eq!(cpu.registers.pc, 0xC001);
+
+        // Request an enabled interrupt.
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        // Wake and execute NOP without servicing the interrupt.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 4);
+        assert_eq!(cpu.state(), super::CpuState::Running);
+        assert_eq!(cpu.registers.pc, 0xC002);
+
+        assert_eq!(bus.pending_interrupts(), 0x01);
+        assert!(!cpu.ime());
+        assert_eq!(cpu.total_cycles(), 12);
+    }
+    #[test]
+    fn halt_wakes_and_services_interrupt_when_ime_enabled() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0x76, 0x00]);
+
+        cpu.ime = true;
+
+        // HALT
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.cycles, 4);
+        assert_eq!(cpu.state(), super::CpuState::Halted);
+
+        // Idle.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::HaltIdle);
+        assert_eq!(step.cycles, 4);
+
+        // Request VBlank.
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Interrupt);
+        assert_eq!(step.cycles, 20);
+        assert_eq!(cpu.state(), super::CpuState::Running);
+        assert_eq!(cpu.registers.pc, 0x0040);
+        assert_eq!(cpu.registers.sp, 0xCFFE);
+        assert_eq!(bus.read_word(0xCFFE), 0xC001);
+        assert_eq!(bus.pending_interrupts(), 0);
+        assert!(!cpu.ime());
+        assert_eq!(cpu.total_cycles(), 28);
+    }
+    #[test]
+    fn halt_bug_suppresses_next_opcode_increment() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[
+            0x76, // HALT
+            0x3E, 0x12, // LD A, $12
+        ]);
+
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(cpu.state(), super::CpuState::Running);
+        assert_eq!(cpu.registers.pc, 0xC001);
+        assert!(cpu.halt_bug);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0x3E);
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert!(!cpu.halt_bug);
+        assert_eq!(cpu.total_cycles(), 12);
+    }
+    #[test]
+    fn ei_halt_bug_returns_to_halt_instruction() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[
+            0xFB, // EI
+            0x76, // HALT
+            0x00, // NOP
+        ]);
+
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        // EI schedules interrupt enabling.
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(!cpu.ime());
+
+        // HALT triggers the HALT bug.
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(cpu.ime());
+        assert!(cpu.halt_bug);
+
+        // Service the interrupt.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Interrupt);
+        assert_eq!(step.cycles, 20);
+        assert_eq!(cpu.registers.pc, 0x0040);
+        assert_eq!(cpu.registers.sp, 0xCFFE);
+
+        // Return address points back to HALT.
+        assert_eq!(bus.read_word(0xCFFE), 0xC001);
+
+        assert!(!cpu.halt_bug);
+        assert!(!cpu.ime());
+        assert_eq!(cpu.total_cycles(), 28);
+    }
+    #[test]
+    fn stop_suspends_execution_until_explicit_wake() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[
+            0x10, 0x00, // STOP
+            0x00, // NOP
+        ]);
+
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 4);
+        assert_eq!(cpu.state(), super::CpuState::Stopped);
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert_eq!(cpu.total_cycles(), 4);
+
+        // No instructions or cycles while stopped.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::StopIdle);
+        assert_eq!(step.cycles, 0);
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert_eq!(cpu.total_cycles(), 4);
+
+        // Explicitly wake the CPU.
+        cpu.wake_from_stop();
+
+        assert_eq!(cpu.state(), super::CpuState::Running);
+
+        // NOP
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 4);
+        assert_eq!(cpu.registers.pc, 0xC003);
+        assert_eq!(cpu.total_cycles(), 8);
     }
 }

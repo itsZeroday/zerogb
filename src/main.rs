@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("\nExecution");
     println!("--------------------------------");
-    println!("Instruction Limit: {}", instruction_limit);
+    println!("CPU Step Limit: {}", instruction_limit);
 
     let result = emulator.run(instruction_limit);
 
