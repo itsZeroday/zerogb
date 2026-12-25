@@ -146,6 +146,72 @@ pub enum Instruction {
     ReturnFromInterrupt,
     Halt,
     Stop,
+
+    PrefixCb,
+}
+
+/// Shift and nibble-swap operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shift8 {
+    LeftArithmetic,
+    RightArithmetic,
+    Swap,
+    RightLogical,
+}
+
+/// Operations selected by a CB-prefixed opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CbOperation {
+    Rotate(Rotate8),
+    Shift(Shift8),
+    Bit(u8),
+    Reset(u8),
+    Set(u8),
+}
+
+/// A decoded CB-prefixed instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CbInstruction {
+    pub operation: CbOperation,
+    pub operand: Operand8,
+}
+
+impl CbInstruction {
+    /// Decodes the second byte of a CB-prefixed instruction.
+    ///
+    /// Every possible byte represents a valid instruction.
+    pub fn decode(opcode: u8) -> Self {
+        let family = opcode >> 6;
+        let operation_bits = (opcode >> 3) & 0b111;
+        let operand_bits = opcode & 0b111;
+
+        let operand =
+            Operand8::from_encoding(operand_bits).expect("CB operand encoding must be valid");
+
+        let operation = match family {
+            0 => match operation_bits {
+                0 => CbOperation::Rotate(Rotate8::LeftCircular),
+                1 => CbOperation::Rotate(Rotate8::RightCircular),
+                2 => CbOperation::Rotate(Rotate8::LeftThroughCarry),
+                3 => CbOperation::Rotate(Rotate8::RightThroughCarry),
+                4 => CbOperation::Shift(Shift8::LeftArithmetic),
+                5 => CbOperation::Shift(Shift8::RightArithmetic),
+                6 => CbOperation::Shift(Shift8::Swap),
+                7 => CbOperation::Shift(Shift8::RightLogical),
+                _ => unreachable!(),
+            },
+
+            1 => CbOperation::Bit(operation_bits),
+
+            2 => CbOperation::Reset(operation_bits),
+
+            3 => CbOperation::Set(operation_bits),
+
+            _ => unreachable!(),
+        };
+
+        Self { operation, operand }
+    }
 }
 
 impl Instruction {
@@ -440,6 +506,9 @@ impl Instruction {
             0xD9 => Some(Self::ReturnFromInterrupt),
             0x10 => Some(Self::Stop),
 
+            // Extended instruction prefix.
+            0xCB => Some(Self::PrefixCb),
+
             // Unsupported primary opcodes.
             _ => None,
         }
@@ -457,9 +526,16 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_opcodes() {
-        assert_eq!(Instruction::decode(0xD3), None);
-        assert_eq!(Instruction::decode(0xCB), None);
-        assert_eq!(Instruction::decode(0xD3), None);
+        let unsupported: Vec<u8> = (0u8..=u8::MAX)
+            .filter(|&opcode| Instruction::decode(opcode).is_none())
+            .collect();
+
+        assert_eq!(
+            unsupported,
+            vec![
+                0xD3, 0xDB, 0xDD, 0xE3, 0xE4, 0xEB, 0xEC, 0xED, 0xF4, 0xFC, 0xFD,
+            ]
+        );
     }
 
     #[test]
@@ -504,12 +580,12 @@ mod tests {
         assert_eq!(Instruction::decode(0xC3), Some(Instruction::JumpAbsolute));
     }
     #[test]
-    fn supports_exactly_two_hundred_forty_four_primary_opcodes() {
-        let count = (0..=u8::MAX)
+    fn recognizes_all_defined_primary_opcode_bytes() {
+        let count = (0u8..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(count, 244);
+        assert_eq!(count, 245);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -1094,6 +1170,61 @@ mod tests {
 
         for (opcode, instruction) in cases {
             assert_eq!(Instruction::decode(opcode), Some(instruction));
+        }
+    }
+
+    #[test]
+    fn decodes_cb_prefix() {
+        assert_eq!(Instruction::decode(0xCB), Some(Instruction::PrefixCb));
+    }
+    #[test]
+    fn decodes_all_cb_opcodes() {
+        use super::{CbInstruction, CbOperation, Operand8, Register8, Rotate8, Shift8};
+
+        let operands = [
+            Operand8::Register(Register8::B),
+            Operand8::Register(Register8::C),
+            Operand8::Register(Register8::D),
+            Operand8::Register(Register8::E),
+            Operand8::Register(Register8::H),
+            Operand8::Register(Register8::L),
+            Operand8::MemoryHl,
+            Operand8::Register(Register8::A),
+        ];
+
+        let transforms = [
+            CbOperation::Rotate(Rotate8::LeftCircular),
+            CbOperation::Rotate(Rotate8::RightCircular),
+            CbOperation::Rotate(Rotate8::LeftThroughCarry),
+            CbOperation::Rotate(Rotate8::RightThroughCarry),
+            CbOperation::Shift(Shift8::LeftArithmetic),
+            CbOperation::Shift(Shift8::RightArithmetic),
+            CbOperation::Shift(Shift8::Swap),
+            CbOperation::Shift(Shift8::RightLogical),
+        ];
+
+        for opcode in 0u8..=u8::MAX {
+            let operand_index = usize::from(opcode % 8);
+            let operation_index = (opcode % 64) / 8;
+
+            let expected_operation = match opcode {
+                0x00..=0x3F => transforms[usize::from(operation_index)],
+
+                0x40..=0x7F => CbOperation::Bit(operation_index),
+
+                0x80..=0xBF => CbOperation::Reset(operation_index),
+
+                0xC0..=0xFF => CbOperation::Set(operation_index),
+            };
+
+            assert_eq!(
+                CbInstruction::decode(opcode),
+                CbInstruction {
+                    operation: expected_operation,
+                    operand: operands[operand_index],
+                },
+                "CB opcode {opcode:02X}"
+            );
         }
     }
 }

@@ -1,6 +1,7 @@
 //! SM83 arithmetic and logical operations.
 
 use super::instructions::Rotate8;
+use super::instructions::Shift8;
 use super::registers::{Flag, Registers};
 
 /// Increments an 8-bit value and updates CPU flags.
@@ -194,6 +195,37 @@ pub(super) fn decimal_adjust(registers: &mut Registers, value: u8) -> u8 {
     registers.set_flags(result == 0, subtract, false, carry);
 
     result
+}
+
+/// Performs an 8-bit shift or nibble swap.
+pub(super) fn shift8(registers: &mut Registers, value: u8, operation: Shift8) -> u8 {
+    let (result, carry) = match operation {
+        Shift8::LeftArithmetic => (value << 1, value & 0x80 != 0),
+
+        Shift8::RightArithmetic => {
+            let sign = value & 0x80;
+
+            ((value >> 1) | sign, value & 0x01 != 0)
+        }
+
+        Shift8::Swap => (value.rotate_left(4), false),
+
+        Shift8::RightLogical => (value >> 1, value & 0x01 != 0),
+    };
+
+    registers.set_flags(result == 0, false, false, carry);
+
+    result
+}
+
+/// Tests a bit without changing the operand.
+pub(super) fn test_bit8(registers: &mut Registers, value: u8, bit: u8) {
+    let mask = 1u8 << bit;
+    let zero = value & mask == 0;
+
+    let carry = registers.flag(Flag::Carry);
+
+    registers.set_flags(zero, false, true, carry);
 }
 
 #[cfg(test)]
@@ -1026,6 +1058,61 @@ mod tests {
 
                     assert!(registers.flag(Flag::Subtract));
                     assert!(!registers.flag(Flag::HalfCarry));
+                }
+            }
+        }
+    }
+    #[test]
+    fn executes_all_shift_operations() {
+        use super::Shift8;
+
+        let cases = [
+            // Operation, input, expected result, expected flags.
+            (Shift8::LeftArithmetic, 0x81, 0x02, 0x10),
+            (Shift8::LeftArithmetic, 0x80, 0x00, 0x90),
+            (Shift8::LeftArithmetic, 0x40, 0x80, 0x00),
+            (Shift8::RightArithmetic, 0x81, 0xC0, 0x10),
+            (Shift8::RightArithmetic, 0x80, 0xC0, 0x00),
+            (Shift8::RightArithmetic, 0x01, 0x00, 0x90),
+            (Shift8::RightLogical, 0x81, 0x40, 0x10),
+            (Shift8::RightLogical, 0x80, 0x40, 0x00),
+            (Shift8::RightLogical, 0x01, 0x00, 0x90),
+            (Shift8::Swap, 0x12, 0x21, 0x00),
+            (Shift8::Swap, 0xF0, 0x0F, 0x00),
+            (Shift8::Swap, 0x00, 0x00, 0x80),
+        ];
+
+        for (operation, input, expected, flags) in cases {
+            let mut registers = Registers::new();
+
+            registers.set_f(0xF0);
+
+            let result = super::shift8(&mut registers, input, operation);
+
+            assert_eq!(result, expected, "{operation:?}");
+            assert_eq!(registers.f(), flags, "{operation:?}");
+        }
+    }
+    #[test]
+    fn tests_every_bit_for_every_input() {
+        for value in 0u8..=u8::MAX {
+            for bit in 0u8..8 {
+                for carry in [0x00, 0x10] {
+                    let mut registers = Registers::new();
+
+                    registers.set_f(0xE0 | carry);
+
+                    super::test_bit8(&mut registers, value, bit);
+
+                    let zero = (value >> bit) & 1 == 0;
+
+                    let expected_flags = (if zero { 0x80 } else { 0x00 }) | 0x20 | carry;
+
+                    assert_eq!(
+                        registers.f(),
+                        expected_flags,
+                        "value={value:02X}, bit={bit}"
+                    );
                 }
             }
         }

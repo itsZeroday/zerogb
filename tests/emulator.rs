@@ -910,3 +910,47 @@ fn executes_interrupt_and_returns_to_main_program() {
     assert_eq!(emulator.bus().read_word(0xCFFE), 0x010C);
     assert_eq!(emulator.cpu().total_cycles(), 96);
 }
+#[test]
+fn executes_cb_rotation_shift_and_bit_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+
+    let program = [
+        0x21, 0x00, 0xC1, // LD HL, $C100
+        0x36, 0x81, // LD (HL), $81
+        0xCB, 0x06, // RLC (HL)
+        0xCB, 0x46, // BIT 0, (HL)
+        0xCB, 0x86, // RES 0, (HL)
+        0xCB, 0xFE, // SET 7, (HL)
+        0x7E, // LD A, (HL)
+        0xCB, 0x37, // SWAP A
+        0xCB, 0x7F, // BIT 7, A
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(9);
+
+    assert_eq!(result.instructions, 9);
+    assert_eq!(result.cycles, 108);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.cpu().registers.a, 0x28);
+    assert_eq!(emulator.cpu().registers.f(), 0xA0);
+    assert_eq!(emulator.cpu().registers.hl(), 0xC100);
+
+    assert_eq!(emulator.bus().read_byte(0xC100), 0x82);
+
+    assert_eq!(emulator.cpu().registers.pc, 0x0112);
+    assert_eq!(emulator.cpu().registers.sp, 0xFFFE);
+
+    assert_eq!(emulator.cpu().total_cycles(), 108);
+}

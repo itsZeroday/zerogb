@@ -11,7 +11,8 @@ use crate::model::Model;
 
 use error::CpuError;
 use instructions::{
-    Arithmetic8, ArithmeticSource, Condition, HighAddress, IndirectAddress, Instruction, Operand8,
+    Arithmetic8, ArithmeticSource, CbInstruction, CbOperation, Condition, HighAddress,
+    IndirectAddress, Instruction, Operand8,
 };
 use registers::{Flag, Registers};
 
@@ -201,6 +202,39 @@ impl Cpu {
             Operand8::MemoryHl => 12,
         }
     }
+    /// Fetches and executes a CB-prefixed instruction.
+    ///
+    /// Returned timing includes both opcode bytes.
+    fn execute_cb(&mut self, bus: &mut Bus) -> u32 {
+        let opcode = self.fetch_byte(bus);
+
+        let CbInstruction { operation, operand } = CbInstruction::decode(opcode);
+
+        let value = self.read_operand8(bus, operand);
+
+        let result = match operation {
+            CbOperation::Rotate(operation) => alu::rotate8(&mut self.registers, value, operation),
+
+            CbOperation::Shift(operation) => alu::shift8(&mut self.registers, value, operation),
+
+            CbOperation::Bit(bit) => {
+                alu::test_bit8(&mut self.registers, value, bit);
+
+                return match operand {
+                    Operand8::Register(_) => 8,
+                    Operand8::MemoryHl => 12,
+                };
+            }
+
+            CbOperation::Reset(bit) => value & !(1u8 << bit),
+
+            CbOperation::Set(bit) => value | (1u8 << bit),
+        };
+
+        self.write_operand8(bus, operand, result);
+
+        Self::operand8_modify_cycles(operand) + 4
+    }
 
     /// Reads an arithmetic operand and determines timing.
     fn arithmetic_source(&mut self, bus: &Bus, source: ArithmeticSource) -> (u8, u32) {
@@ -357,6 +391,8 @@ impl Cpu {
         let cycles = match instruction {
             // No operation.
             Instruction::Nop => 4,
+            // CB-prefixed extended instructions.
+            Instruction::PrefixCb => self.execute_cb(bus),
 
             // 8-bit immediate loads.
             Instruction::Load8Immediate(register) => {
@@ -3321,5 +3357,256 @@ mod tests {
         assert_eq!(step.cycles, 4);
         assert_eq!(cpu.registers.pc, 0xC003);
         assert_eq!(cpu.total_cycles(), 8);
+    }
+    fn expected_cb_result(opcode: u8, value: u8, flags: u8) -> (u8, u8) {
+        let family = opcode / 64;
+        let operation = (opcode % 64) / 8;
+
+        let wide = u16::from(value);
+        let carry_in = u16::from(flags & 0x10 != 0);
+
+        if family == 0 {
+            let (result, carry) = match operation {
+                // RLC
+                0 => ((wide * 2 + wide / 128) as u8, wide >= 128),
+
+                // RRC
+                1 => ((wide / 2 + (wide % 2) * 128) as u8, value & 1 != 0),
+
+                // RL
+                2 => ((wide * 2 + carry_in) as u8, wide >= 128),
+
+                // RR
+                3 => ((wide / 2 + carry_in * 128) as u8, value & 1 != 0),
+
+                // SLA
+                4 => ((wide * 2) as u8, wide >= 128),
+
+                // SRA
+                5 => ((wide / 2 + (wide / 128) * 128) as u8, value & 1 != 0),
+
+                // SWAP
+                6 => (((wide % 16) * 16 + wide / 16) as u8, false),
+
+                // SRL
+                7 => ((wide / 2) as u8, value & 1 != 0),
+
+                _ => unreachable!(),
+            };
+
+            let result_flags =
+                (if result == 0 { 0x80 } else { 0x00 }) | (if carry { 0x10 } else { 0x00 });
+
+            return (result, result_flags);
+        }
+
+        let mask = 1u8 << operation;
+        let selected_bit = (value / mask) & 1;
+
+        match family {
+            // BIT
+            1 => {
+                let result_flags =
+                    (if selected_bit == 0 { 0x80 } else { 0x00 }) | 0x20 | (flags & 0x10);
+
+                (value, result_flags)
+            }
+
+            // RES
+            2 => (value - selected_bit * mask, flags),
+
+            // SET
+            3 => (value + (1 - selected_bit) * mask, flags),
+
+            _ => unreachable!(),
+        }
+    }
+    #[test]
+    fn executes_all_cb_opcodes_for_every_input_and_flags() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[0xCB, 0x00]);
+
+        for opcode in 0u8..=u8::MAX {
+            bus.write_byte(0xC001, opcode);
+
+            let operand_index = usize::from(opcode % 8);
+
+            let expected_cycles = match (opcode / 64, operand_index) {
+                (_, 0..=5 | 7) => 8,
+                (1, 6) => 12,
+                (_, 6) => 16,
+                _ => unreachable!(),
+            };
+
+            for value in 0u8..=u8::MAX {
+                for flags in (0u8..=0xF0).step_by(16) {
+                    // Operand encoding order:
+                    // B, C, D, E, H, L, (HL), A.
+                    let mut expected = [0x12, 0x34, 0x56, 0x78, 0xC1, 0x00, 0x5A, 0x9A];
+
+                    expected[operand_index] = value;
+
+                    // Restore initial CPU registers.
+                    cpu.registers.b = expected[0];
+                    cpu.registers.c = expected[1];
+                    cpu.registers.d = expected[2];
+                    cpu.registers.e = expected[3];
+                    cpu.registers.h = expected[4];
+                    cpu.registers.l = expected[5];
+                    cpu.registers.a = expected[7];
+
+                    cpu.registers.set_f(flags);
+
+                    cpu.registers.pc = 0xC000;
+                    cpu.registers.sp = 0xD000;
+
+                    // Initialize the memory operand.
+                    bus.write_byte(0xC100, expected[6]);
+
+                    let (result, expected_flags) = expected_cb_result(opcode, value, flags);
+
+                    expected[operand_index] = result;
+
+                    let previous_cycles = cpu.total_cycles();
+
+                    let step = cpu.step_event(&mut bus).unwrap();
+
+                    let actual = [
+                        cpu.registers.b,
+                        cpu.registers.c,
+                        cpu.registers.d,
+                        cpu.registers.e,
+                        cpu.registers.h,
+                        cpu.registers.l,
+                        bus.read_byte(0xC100),
+                        cpu.registers.a,
+                    ];
+
+                    assert_eq!(
+                        actual, expected,
+                        "CB {opcode:02X}, value={value:02X}, F={flags:02X}"
+                    );
+
+                    assert_eq!(
+                        cpu.registers.f(),
+                        expected_flags,
+                        "CB {opcode:02X}, value={value:02X}, F={flags:02X}"
+                    );
+
+                    assert_eq!(step.kind, super::StepKind::Instruction);
+
+                    assert_eq!(step.cycles, expected_cycles, "CB {opcode:02X} timing");
+
+                    assert_eq!(cpu.registers.pc, 0xC002);
+                    assert_eq!(cpu.registers.sp, 0xD000);
+
+                    assert_eq!(
+                        cpu.total_cycles() - previous_cycles,
+                        u64::from(expected_cycles)
+                    );
+
+                    assert_eq!(cpu.state(), super::CpuState::Running);
+
+                    assert!(!cpu.ime());
+                    assert!(!cpu.ime_enable_pending());
+                }
+            }
+        }
+    }
+    #[test]
+    fn cb_instruction_wraps_program_counter() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[]);
+
+        cpu.registers.pc = 0xFFFE;
+        cpu.registers.b = 0x80;
+
+        // Prefix is stored in HRAM.
+        bus.write_byte(0xFFFE, 0xCB);
+
+        // Suffix is read from the interrupt enable register.
+        bus.write_byte(0xFFFF, 0x00);
+
+        // CB 00: RLC B
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 8);
+
+        assert_eq!(cpu.registers.b, 0x01);
+        assert_eq!(cpu.registers.f(), 0x10);
+
+        // Fetching across 0xFFFF wraps the address.
+        assert_eq!(cpu.registers.pc, 0x0000);
+        assert_eq!(cpu.total_cycles(), 8);
+    }
+    #[test]
+    fn ei_delay_treats_cb_as_one_instruction() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[
+            0xFB, // EI
+            0xCB, 0x00, // RLC B
+            0x00, // NOP
+        ]);
+
+        cpu.registers.b = 0x80;
+
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        // EI schedules interrupt enabling.
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(!cpu.ime());
+        assert!(cpu.ime_enable_pending());
+
+        // The complete CB instruction must execute before
+        // interrupts become eligible for servicing.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Instruction);
+        assert_eq!(step.cycles, 8);
+        assert_eq!(cpu.registers.b, 0x01);
+        assert_eq!(cpu.registers.pc, 0xC003);
+
+        assert!(cpu.ime());
+        assert!(!cpu.ime_enable_pending());
+
+        // Service the interrupt.
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        assert_eq!(step.kind, super::StepKind::Interrupt);
+        assert_eq!(step.cycles, 20);
+
+        assert_eq!(cpu.registers.pc, 0x0040);
+        assert_eq!(cpu.registers.sp, 0xCFFE);
+        assert_eq!(bus.read_word(0xCFFE), 0xC003);
+
+        assert_eq!(cpu.total_cycles(), 32);
+    }
+    #[test]
+    fn halt_bug_reuses_cb_prefix_as_extended_opcode() {
+        let (mut cpu, mut bus) = prepare_cpu_control_test(&[
+            0x76, // HALT
+            0xCB, 0x00, // Normally RLC B
+        ]);
+
+        cpu.registers.e = 0x00;
+        cpu.registers.set_f(0xB0);
+
+        bus.write_byte(0xFFFF, 0x01);
+        bus.request_interrupt(0x01);
+
+        // Trigger the HALT bug.
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(cpu.halt_bug);
+        assert_eq!(cpu.registers.pc, 0xC001);
+
+        // PC increment is suppressed for the prefix fetch.
+        //
+        // The CPU therefore decodes CB CB, which is SET 1, E.
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.e, 0x02);
+        assert_eq!(cpu.registers.f(), 0xB0);
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert!(!cpu.halt_bug);
+        assert_eq!(cpu.total_cycles(), 12);
     }
 }
