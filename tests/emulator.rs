@@ -299,3 +299,77 @@ fn executes_stack_pointer_transfer_program() {
     assert_eq!(emulator.cpu().registers.f(), 0x80);
     assert_eq!(emulator.cpu().registers.pc, 0x0107);
 }
+#[test]
+fn executes_register_arithmetic_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x3E, 0xFE, // LD A, $FE
+        0x3C, // INC A
+        0x3C, // INC A
+        0x47, // LD B, A
+        0x05, // DEC B
+        0x3C, // INC A
+        0x3D, // DEC A
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(7);
+
+    assert_eq!(result.instructions, 7);
+    assert_eq!(result.cycles, 32);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    let registers = &emulator.cpu().registers;
+
+    assert_eq!(registers.a, 0x00);
+    assert_eq!(registers.b, 0xFF);
+    assert_eq!(registers.f(), 0xC0);
+    assert_eq!(registers.pc, 0x0108);
+}
+#[test]
+fn executes_memory_arithmetic_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x21, 0x23, 0xC1, // LD HL, $C123
+        0x36, 0x0F, // LD (HL), $0F
+        0x34, // INC (HL)
+        0x7E, // LD A, (HL)
+        0x35, // DEC (HL)
+        0x46, // LD B, (HL)
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(6);
+
+    assert_eq!(result.instructions, 6);
+    assert_eq!(result.cycles, 64);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    let registers = &emulator.cpu().registers;
+
+    assert_eq!(registers.a, 0x10);
+    assert_eq!(registers.b, 0x0F);
+    assert_eq!(registers.hl(), 0xC123);
+    assert_eq!(registers.f(), 0x60);
+    assert_eq!(registers.pc, 0x0109);
+
+    assert_eq!(emulator.bus().read_byte(0xC123), 0x0F);
+}

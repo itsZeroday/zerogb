@@ -1,5 +1,7 @@
 //! SM83 processor implementation.
 
+mod alu;
+
 pub mod error;
 pub mod instructions;
 pub mod registers;
@@ -8,9 +10,8 @@ use crate::bus::Bus;
 use crate::model::Model;
 
 use error::CpuError;
-use instructions::{HighAddress, IndirectAddress, Instruction};
+use instructions::{HighAddress, IndirectAddress, Instruction, Operand8};
 use registers::Registers;
-
 #[derive(Debug, Default)]
 pub struct Cpu {
     pub registers: Registers,
@@ -116,7 +117,35 @@ impl Cpu {
 
         (address, cycles)
     }
+    /// Reads an 8-bit register or memory operand.
+    fn read_operand8(&self, bus: &Bus, operand: Operand8) -> u8 {
+        match operand {
+            Operand8::Register(register) => self.registers.read8(register),
 
+            Operand8::MemoryHl => bus.read_byte(self.registers.hl()),
+        }
+    }
+
+    /// Writes an 8-bit register or memory operand.
+    fn write_operand8(&mut self, bus: &mut Bus, operand: Operand8, value: u8) {
+        match operand {
+            Operand8::Register(register) => {
+                self.registers.write8(register, value);
+            }
+
+            Operand8::MemoryHl => {
+                bus.write_byte(self.registers.hl(), value);
+            }
+        }
+    }
+
+    /// Returns timing for an 8-bit read-modify-write operation.
+    fn operand8_modify_cycles(operand: Operand8) -> u32 {
+        match operand {
+            Operand8::Register(_) => 4,
+            Operand8::MemoryHl => 12,
+        }
+    }
     /// Fetches, decodes, and executes one instruction.
     ///
     /// Returns the number of T-cycles consumed.
@@ -242,7 +271,25 @@ impl Cpu {
 
                 8
             }
+            Instruction::Increment8(operand) => {
+                let value = self.read_operand8(bus, operand);
 
+                let result = alu::increment8(&mut self.registers, value);
+
+                self.write_operand8(bus, operand, result);
+
+                Self::operand8_modify_cycles(operand)
+            }
+
+            Instruction::Decrement8(operand) => {
+                let value = self.read_operand8(bus, operand);
+
+                let result = alu::decrement8(&mut self.registers, value);
+
+                self.write_operand8(bus, operand, result);
+
+                Self::operand8_modify_cycles(operand)
+            }
             Instruction::JumpAbsolute => {
                 let destination = self.fetch_word(bus);
 
@@ -1181,5 +1228,156 @@ mod tests {
         assert_eq!(cpu.registers.hl(), 0xDFFF);
         assert_eq!(cpu.registers.pc, 0xC001);
         assert_eq!(cpu.registers.f(), 0xF0);
+    }
+    #[test]
+    fn executes_all_register_increments() {
+        let cases = [
+            (0x04, Register8::B),
+            (0x0C, Register8::C),
+            (0x14, Register8::D),
+            (0x1C, Register8::E),
+            (0x24, Register8::H),
+            (0x2C, Register8::L),
+            (0x3C, Register8::A),
+        ];
+
+        for (opcode, register) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.write8(register, 0x0F);
+            cpu.registers.set_f(0xD0);
+
+            bus.write_byte(0xC000, opcode);
+
+            assert_eq!(cpu.step(&mut bus), Ok(4));
+
+            assert_eq!(cpu.registers.read8(register), 0x10);
+
+            assert_eq!(cpu.registers.f(), 0x30);
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 4);
+        }
+    }
+
+    #[test]
+    fn executes_all_register_decrements() {
+        let cases = [
+            (0x05, Register8::B),
+            (0x0D, Register8::C),
+            (0x15, Register8::D),
+            (0x1D, Register8::E),
+            (0x25, Register8::H),
+            (0x2D, Register8::L),
+            (0x3D, Register8::A),
+        ];
+
+        for (opcode, register) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+            cpu.registers.write8(register, 0x10);
+            cpu.registers.set_f(0x90);
+
+            bus.write_byte(0xC000, opcode);
+
+            assert_eq!(cpu.step(&mut bus), Ok(4));
+
+            assert_eq!(cpu.registers.read8(register), 0x0F);
+
+            assert_eq!(cpu.registers.f(), 0x70);
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 4);
+        }
+    }
+
+    #[test]
+    fn executes_indirect_hl_increment() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_hl(0xC123);
+        cpu.registers.set_f(0x10);
+
+        bus.write_byte(0xC000, 0x34);
+        bus.write_byte(0xC123, 0xFF);
+
+        assert_eq!(cpu.step(&mut bus), Ok(12));
+
+        assert_eq!(bus.read_byte(0xC123), 0x00);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(cpu.registers.f(), 0xB0);
+        assert_eq!(cpu.registers.pc, 0xC001);
+        assert_eq!(cpu.total_cycles(), 12);
+    }
+
+    #[test]
+    fn executes_indirect_hl_decrement() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_hl(0xC123);
+        cpu.registers.set_f(0x10);
+
+        bus.write_byte(0xC000, 0x35);
+        bus.write_byte(0xC123, 0x00);
+
+        assert_eq!(cpu.step(&mut bus), Ok(12));
+
+        assert_eq!(bus.read_byte(0xC123), 0xFF);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(cpu.registers.f(), 0x70);
+        assert_eq!(cpu.registers.pc, 0xC001);
+        assert_eq!(cpu.total_cycles(), 12);
+    }
+
+    #[test]
+    fn increment_preserves_unrelated_registers() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_bc(0x1234);
+        cpu.registers.set_de(0x5678);
+        cpu.registers.set_hl(0xC123);
+        cpu.registers.sp = 0xFFFE;
+        cpu.registers.a = 0x42;
+
+        bus.write_byte(0xC000, 0x3C);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(cpu.registers.a, 0x43);
+        assert_eq!(cpu.registers.bc(), 0x1234);
+        assert_eq!(cpu.registers.de(), 0x5678);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+    }
+
+    #[test]
+    fn decrement_preserves_unrelated_registers() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_bc(0x1234);
+        cpu.registers.set_de(0x5678);
+        cpu.registers.set_hl(0xC123);
+        cpu.registers.sp = 0xFFFE;
+        cpu.registers.a = 0x42;
+
+        bus.write_byte(0xC000, 0x3D);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(cpu.registers.a, 0x41);
+        assert_eq!(cpu.registers.bc(), 0x1234);
+        assert_eq!(cpu.registers.de(), 0x5678);
+        assert_eq!(cpu.registers.hl(), 0xC123);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
     }
 }

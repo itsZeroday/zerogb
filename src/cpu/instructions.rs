@@ -19,6 +19,24 @@ pub enum HighAddress {
     RegisterC,
 }
 
+/// An 8-bit register or memory operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand8 {
+    Register(Register8),
+    MemoryHl,
+}
+
+impl Operand8 {
+    /// Decodes a three-bit operand encoding.
+    pub fn from_encoding(encoding: u8) -> Option<Self> {
+        match encoding {
+            6 => Some(Self::MemoryHl),
+
+            _ => Register8::from_encoding(encoding).map(Self::Register),
+        }
+    }
+}
+
 /// Instructions currently supported by the processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
@@ -52,6 +70,9 @@ pub enum Instruction {
 
     StoreStackPointerAbsolute,
     LoadStackPointerFromHl,
+
+    Increment8(Operand8),
+    Decrement8(Operand8),
 
     JumpAbsolute,
 }
@@ -166,6 +187,20 @@ impl Instruction {
             0x08 => Some(Self::StoreStackPointerAbsolute),
             0xF9 => Some(Self::LoadStackPointerFromHl),
 
+            // 8-bit increment instructions.
+            0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C => {
+                let encoding = (opcode >> 3) & 0b111;
+
+                Some(Self::Increment8(Operand8::from_encoding(encoding)?))
+            }
+
+            // 8-bit decrement instructions.
+            0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D => {
+                let encoding = (opcode >> 3) & 0b111;
+
+                Some(Self::Decrement8(Operand8::from_encoding(encoding)?))
+            }
+
             // Control flow.
             0xC3 => Some(Self::JumpAbsolute),
 
@@ -233,12 +268,12 @@ mod tests {
     }
 
     #[test]
-    fn supports_exactly_ninety_three_primary_opcodes() {
+    fn supports_exactly_one_hundred_nine_primary_opcodes() {
         let supported = (0u8..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(supported, 93);
+        assert_eq!(supported, 109);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -429,5 +464,71 @@ mod tests {
             Instruction::decode(0xF9),
             Some(Instruction::LoadStackPointerFromHl)
         );
+    }
+    #[test]
+    fn decodes_all_8_bit_operands() {
+        let expected = [
+            Operand8::Register(Register8::B),
+            Operand8::Register(Register8::C),
+            Operand8::Register(Register8::D),
+            Operand8::Register(Register8::E),
+            Operand8::Register(Register8::H),
+            Operand8::Register(Register8::L),
+            Operand8::MemoryHl,
+            Operand8::Register(Register8::A),
+        ];
+
+        for (encoding, operand) in expected.into_iter().enumerate() {
+            assert_eq!(Operand8::from_encoding(encoding as u8), Some(operand));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_8_bit_operand_encodings() {
+        for encoding in 8u8..=u8::MAX {
+            assert_eq!(Operand8::from_encoding(encoding), None);
+        }
+    }
+
+    #[test]
+    fn decodes_all_increment_instructions() {
+        let cases = [
+            (0x04, Operand8::Register(Register8::B)),
+            (0x0C, Operand8::Register(Register8::C)),
+            (0x14, Operand8::Register(Register8::D)),
+            (0x1C, Operand8::Register(Register8::E)),
+            (0x24, Operand8::Register(Register8::H)),
+            (0x2C, Operand8::Register(Register8::L)),
+            (0x34, Operand8::MemoryHl),
+            (0x3C, Operand8::Register(Register8::A)),
+        ];
+
+        for (opcode, operand) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Increment8(operand))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_all_decrement_instructions() {
+        let cases = [
+            (0x05, Operand8::Register(Register8::B)),
+            (0x0D, Operand8::Register(Register8::C)),
+            (0x15, Operand8::Register(Register8::D)),
+            (0x1D, Operand8::Register(Register8::E)),
+            (0x25, Operand8::Register(Register8::H)),
+            (0x2D, Operand8::Register(Register8::L)),
+            (0x35, Operand8::MemoryHl),
+            (0x3D, Operand8::Register(Register8::A)),
+        ];
+
+        for (opcode, operand) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::Decrement8(operand))
+            );
+        }
     }
 }
