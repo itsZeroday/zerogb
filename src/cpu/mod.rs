@@ -3610,3 +3610,5 @@ mod tests {
         assert_eq!(cpu.total_cycles(), 12);
     }
 }
+#[cfg(test)]
+mod reference_tests;

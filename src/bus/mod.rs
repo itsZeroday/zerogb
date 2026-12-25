@@ -12,6 +12,8 @@ pub struct Bus {
     hram: [u8; HRAM_SIZE],
     interrupt_enable: u8,
     interrupt_flags: u8,
+    #[cfg(test)]
+    flat_test_memory: Option<Box<[u8]>>,
 }
 
 impl Bus {
@@ -23,51 +25,104 @@ impl Bus {
             hram: [0; HRAM_SIZE],
             interrupt_enable: 0,
             interrupt_flags: 0,
+
+            #[cfg(test)]
+            flat_test_memory: None,
+        }
+    }
+
+    /// Enables a flat 64 KiB address space for isolated CPU tests.
+    ///
+    /// Existing flat memory is cleared when this method
+    /// is called again.
+    #[cfg(test)]
+    pub(crate) fn enable_flat_test_memory(&mut self) {
+        match &mut self.flat_test_memory {
+            Some(memory) => memory.fill(0),
+
+            None => {
+                self.flat_test_memory = Some(vec![0; 0x10000].into_boxed_slice());
+            }
         }
     }
 
     /// Reads a byte from the CPU address space.
     pub fn read_byte(&self, address: u16) -> u8 {
+        #[cfg(test)]
+        if let Some(memory) = &self.flat_test_memory {
+            return memory[usize::from(address)];
+        }
+
         match address {
             0x0000..=0x7FFF => self.cartridge.read_byte(address),
+
             0xA000..=0xBFFF => self.cartridge.read_byte(address),
+
             0xC000..=0xDFFF => self.wram[(address - 0xC000) as usize],
+
             0xE000..=0xFDFF => self.wram[(address - 0xE000) as usize],
+
             0xFF0F => self.interrupt_flags | 0xE0,
+
             0xFF80..=0xFFFE => self.hram[(address - 0xFF80) as usize],
+
             0xFFFF => self.interrupt_enable,
+
             _ => 0xFF,
         }
     }
 
     /// Writes a byte to the CPU address space.
     pub fn write_byte(&mut self, address: u16, value: u8) {
+        #[cfg(test)]
+        if let Some(memory) = &mut self.flat_test_memory {
+            memory[usize::from(address)] = value;
+            return;
+        }
+
         match address {
-            0x0000..=0x7FFF => self.cartridge.write_byte(address, value),
-            0xA000..=0xBFFF => self.cartridge.write_byte(address, value),
+            0x0000..=0x7FFF => {
+                self.cartridge.write_byte(address, value);
+            }
+
+            0xA000..=0xBFFF => {
+                self.cartridge.write_byte(address, value);
+            }
+
             0xC000..=0xDFFF => {
                 self.wram[(address - 0xC000) as usize] = value;
             }
+
             0xE000..=0xFDFF => {
                 self.wram[(address - 0xE000) as usize] = value;
             }
+
             0xFF0F => {
                 self.interrupt_flags = value & INTERRUPT_MASK;
             }
+
             0xFF80..=0xFFFE => {
                 self.hram[(address - 0xFF80) as usize] = value;
             }
+
             0xFFFF => {
                 self.interrupt_enable = value;
             }
+
             _ => {}
         }
     }
 
     /// Returns interrupts that are both enabled and requested.
     pub fn pending_interrupts(&self) -> u8 {
+        #[cfg(test)]
+        if self.flat_test_memory.is_some() {
+            return 0;
+        }
+
         self.interrupt_enable & self.interrupt_flags & INTERRUPT_MASK
     }
+
     /// Reads a 16-bit little-endian value from memory.
     pub fn read_word(&self, address: u16) -> u16 {
         let low = self.read_byte(address);
@@ -78,12 +133,12 @@ impl Bus {
 
     /// Requests one or more hardware interrupts.
     pub fn request_interrupt(&mut self, mask: u8) {
-        self.interrupt_flags |= mask & 0x1F;
+        self.interrupt_flags |= mask & INTERRUPT_MASK;
     }
 
     /// Acknowledges one or more interrupt requests.
     pub fn acknowledge_interrupt(&mut self, mask: u8) {
-        self.interrupt_flags &= !(mask & 0x1F);
+        self.interrupt_flags &= !(mask & INTERRUPT_MASK);
     }
 
     /// Writes a 16-bit little-endian value to memory.
@@ -503,5 +558,44 @@ mod tests {
         assert_eq!(bus.read_byte(0xFF0F), 0xE0);
         assert_eq!(bus.pending_interrupts(), 0x00);
         assert_eq!(bus.read_byte(0xFFFF), 0x1F);
+    }
+    #[test]
+    fn supports_isolated_flat_memory_for_cpu_tests() {
+        let mut bus = create_test_bus();
+
+        bus.enable_flat_test_memory();
+
+        let cases = [
+            (0x0000, 0x12),
+            (0x2000, 0x34),
+            (0x8000, 0x56),
+            (0xC000, 0x78),
+            (0xE000, 0x9A),
+            (0xFE00, 0xBC),
+            (0xFF0F, 0xDE),
+            (0xFFFF, 0xFF),
+        ];
+
+        for (address, value) in cases {
+            bus.write_byte(address, value);
+        }
+
+        for (address, value) in cases {
+            assert_eq!(bus.read_byte(address), value, "Address {address:04X}");
+        }
+
+        // WRAM and echo RAM are independent in flat mode.
+        assert_eq!(bus.read_byte(0xC000), 0x78);
+        assert_eq!(bus.read_byte(0xE000), 0x9A);
+
+        // Interrupt registers behave like ordinary memory.
+        assert_eq!(bus.pending_interrupts(), 0);
+
+        // Clear flat memory for another test case.
+        bus.enable_flat_test_memory();
+
+        for (address, _) in cases {
+            assert_eq!(bus.read_byte(address), 0);
+        }
     }
 }
