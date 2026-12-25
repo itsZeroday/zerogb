@@ -1,0 +1,265 @@
+//! SM83 processor implementation.
+
+pub mod registers;
+
+use crate::bus::Bus;
+use crate::model::Model;
+use registers::Registers;
+
+/// The Game Boy's SM83 processor.
+#[derive(Debug, Default)]
+pub struct Cpu {
+    pub registers: Registers,
+}
+
+impl Cpu {
+    /// Creates a zero-initialized processor.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a processor with post-boot register values.
+    ///
+    /// CGB initialization assumes native color mode.
+    pub fn post_boot(model: Model, header_checksum: u8) -> Self {
+        let mut cpu = Self::new();
+
+        match model {
+            Model::Dmg => {
+                let flags = if header_checksum == 0 { 0x80 } else { 0xB0 };
+
+                cpu.registers.set_af(0x0100 | flags);
+                cpu.registers.set_bc(0x0013);
+                cpu.registers.set_de(0x00D8);
+                cpu.registers.set_hl(0x014D);
+            }
+
+            Model::Cgb => {
+                cpu.registers.set_af(0x1180);
+                cpu.registers.set_bc(0x0000);
+                cpu.registers.set_de(0xFF56);
+                cpu.registers.set_hl(0x000D);
+            }
+        }
+
+        cpu.registers.sp = 0xFFFE;
+        cpu.registers.pc = 0x0100;
+
+        cpu
+    }
+
+    /// Fetches a byte at PC and advances PC by one.
+    pub fn fetch_byte(&mut self, bus: &Bus) -> u8 {
+        let value = bus.read_byte(self.registers.pc);
+
+        self.registers.pc = self.registers.pc.wrapping_add(1);
+
+        value
+    }
+
+    /// Fetches a 16-bit little-endian value and advances PC by two.
+    pub fn fetch_word(&mut self, bus: &Bus) -> u16 {
+        let low = self.fetch_byte(bus);
+        let high = self.fetch_byte(bus);
+
+        u16::from_le_bytes([low, high])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use registers::Flag;
+
+    #[test]
+    fn creates_cpu() {
+        let cpu = Cpu::new();
+
+        assert_eq!(cpu.registers.a, 0);
+        assert_eq!(cpu.registers.f(), 0);
+        assert_eq!(cpu.registers.pc, 0);
+        assert_eq!(cpu.registers.sp, 0);
+    }
+
+    #[test]
+    fn cpu_registers_are_independent() {
+        let mut first = Cpu::new();
+        let second = Cpu::new();
+
+        first.registers.a = 0x42;
+
+        assert_eq!(first.registers.a, 0x42);
+        assert_eq!(second.registers.a, 0x00);
+    }
+
+    #[test]
+    fn initializes_dmg_post_boot_registers() {
+        let cpu = Cpu::post_boot(Model::Dmg, 0x26);
+
+        assert_eq!(cpu.registers.af(), 0x01B0);
+        assert_eq!(cpu.registers.bc(), 0x0013);
+        assert_eq!(cpu.registers.de(), 0x00D8);
+        assert_eq!(cpu.registers.hl(), 0x014D);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+        assert_eq!(cpu.registers.pc, 0x0100);
+    }
+
+    #[test]
+    fn initializes_dmg_with_zero_header_checksum() {
+        let cpu = Cpu::post_boot(Model::Dmg, 0x00);
+
+        assert_eq!(cpu.registers.af(), 0x0180);
+    }
+
+    #[test]
+    fn initializes_cgb_post_boot_registers() {
+        let cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        assert_eq!(cpu.registers.af(), 0x1180);
+        assert_eq!(cpu.registers.bc(), 0x0000);
+        assert_eq!(cpu.registers.de(), 0xFF56);
+        assert_eq!(cpu.registers.hl(), 0x000D);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+        assert_eq!(cpu.registers.pc, 0x0100);
+    }
+
+    #[test]
+    fn initializes_dmg_post_boot_flags() {
+        let cpu = Cpu::post_boot(Model::Dmg, 0x26);
+
+        assert!(cpu.registers.flag(Flag::Zero));
+        assert!(!cpu.registers.flag(Flag::Subtract));
+        assert!(cpu.registers.flag(Flag::HalfCarry));
+        assert!(cpu.registers.flag(Flag::Carry));
+    }
+
+    #[test]
+    fn initializes_cgb_post_boot_flags() {
+        let cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        assert!(cpu.registers.flag(Flag::Zero));
+        assert!(!cpu.registers.flag(Flag::Subtract));
+        assert!(!cpu.registers.flag(Flag::HalfCarry));
+        assert!(!cpu.registers.flag(Flag::Carry));
+    }
+
+    #[test]
+    fn post_boot_initialization_preserves_default_constructor() {
+        let _booted = Cpu::post_boot(Model::Cgb, 0x26);
+        let cpu = Cpu::new();
+
+        assert_eq!(cpu.registers.af(), 0x0000);
+        assert_eq!(cpu.registers.bc(), 0x0000);
+        assert_eq!(cpu.registers.de(), 0x0000);
+        assert_eq!(cpu.registers.hl(), 0x0000);
+        assert_eq!(cpu.registers.sp, 0x0000);
+        assert_eq!(cpu.registers.pc, 0x0000);
+    }
+    fn create_test_bus() -> Bus {
+        let mut rom = vec![0; 32 * 1024];
+
+        rom[0x0100] = 0x00;
+        rom[0x0101] = 0xC3;
+        rom[0x0102] = 0x6E;
+        rom[0x0103] = 0x01;
+        rom[0x0000] = 0xAB;
+
+        let cartridge = crate::cartridge::Cartridge::new(rom).unwrap();
+
+        Bus::new(cartridge)
+    }
+
+    #[test]
+    fn fetches_byte_at_program_counter() {
+        let bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        assert_eq!(cpu.fetch_byte(&bus), 0x00);
+    }
+
+    #[test]
+    fn byte_fetch_advances_program_counter() {
+        let bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        cpu.fetch_byte(&bus);
+
+        assert_eq!(cpu.registers.pc, 0x0101);
+    }
+
+    #[test]
+    fn fetches_consecutive_bytes() {
+        let bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        assert_eq!(cpu.fetch_byte(&bus), 0x00);
+        assert_eq!(cpu.fetch_byte(&bus), 0xC3);
+        assert_eq!(cpu.fetch_byte(&bus), 0x6E);
+        assert_eq!(cpu.fetch_byte(&bus), 0x01);
+
+        assert_eq!(cpu.registers.pc, 0x0104);
+    }
+
+    #[test]
+    fn fetches_little_endian_word() {
+        let bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0x0102;
+
+        assert_eq!(cpu.fetch_word(&bus), 0x016E);
+    }
+
+    #[test]
+    fn word_fetch_advances_program_counter() {
+        let bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0x0102;
+
+        cpu.fetch_word(&bus);
+
+        assert_eq!(cpu.registers.pc, 0x0104);
+    }
+
+    #[test]
+    fn byte_fetch_wraps_program_counter() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        bus.write_byte(0xFFFF, 0x42);
+        cpu.registers.pc = 0xFFFF;
+
+        assert_eq!(cpu.fetch_byte(&bus), 0x42);
+        assert_eq!(cpu.registers.pc, 0x0000);
+    }
+
+    #[test]
+    fn word_fetch_wraps_program_counter() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        bus.write_byte(0xFFFF, 0x34);
+        cpu.registers.pc = 0xFFFF;
+
+        assert_eq!(cpu.fetch_word(&bus), 0xAB34);
+        assert_eq!(cpu.registers.pc, 0x0001);
+    }
+
+    #[test]
+    fn fetching_preserves_other_registers() {
+        let bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        cpu.fetch_byte(&bus);
+        cpu.fetch_byte(&bus);
+        cpu.fetch_word(&bus);
+
+        assert_eq!(cpu.registers.af(), 0x1180);
+        assert_eq!(cpu.registers.bc(), 0x0000);
+        assert_eq!(cpu.registers.de(), 0xFF56);
+        assert_eq!(cpu.registers.hl(), 0x000D);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+        assert_eq!(cpu.registers.pc, 0x0104);
+    }
+}
