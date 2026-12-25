@@ -145,6 +145,30 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("Completed Frames:     {}", ppu.completed_frames());
 
+    println!("LCD Status:           0x{:02X}", ppu.stat());
+
+    println!("LY Compare:           {}", ppu.lyc());
+
+    println!("LYC Coincidence:      {}", ppu.lyc_match());
+
+    println!("STAT IRQ Line:        {}", ppu.stat_irq_line());
+
+    println!("STAT Interrupts:      {}", ppu.stat_interrupt_count());
+
+    println!("Scroll X:             {}", ppu.read_register(0xFF43));
+
+    println!("Scroll Y:             {}", ppu.read_register(0xFF42));
+
+    println!("Window X:             {}", ppu.read_register(0xFF4B));
+
+    println!("Window Y:             {}", ppu.read_register(0xFF4A));
+
+    println!("BG Palette:           0x{:02X}", ppu.read_register(0xFF47));
+
+    println!("OBJ Palette 0:        0x{:02X}", ppu.read_register(0xFF48));
+
+    println!("OBJ Palette 1:        0x{:02X}", ppu.read_register(0xFF49));
+
     let registers = &emulator.cpu().registers;
 
     println!("\nFinal CPU Registers");

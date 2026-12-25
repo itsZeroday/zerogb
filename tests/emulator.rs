@@ -1125,3 +1125,57 @@ fn vblank_interrupt_wakes_halted_cpu() {
     // Interrupt servicing acknowledged the request.
     assert_eq!(emulator.bus().read_byte(0xFF0F) & 0x01, 0);
 }
+#[test]
+fn stat_coincidence_interrupt_wakes_halted_cpu() {
+    let mut rom = vec![0; 32 * 1024];
+
+    rom[0x014D] = 0xE7;
+
+    let program = [
+        0x3E, 0x01, // LD A, $01
+        0xE0, 0x45, // LDH ($45), A: LYC
+        0x3E, 0x40, // LD A, $40
+        0xE0, 0x41, // LDH ($41), A: STAT
+        0x3E, 0x02, // LD A, $02
+        0xEA, 0xFF, 0xFF, // LD ($FFFF), A: IE
+        0xFB, // EI
+        0x76, // HALT
+        0xD3, // Illegal opcode
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    // LCD STAT interrupt handler at $0048.
+    let handler = [
+        0x3E, 0x42, // LD A, $42
+        0xEA, 0x00, 0xC0, // LD ($C000), A
+        0xC3, 0x4D, 0x00, // JP $004D
+    ];
+
+    let start = 0x0048;
+    let end = start + handler.len();
+
+    rom[start..end].copy_from_slice(&handler);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(200);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    // The PPU generated exactly one STAT interrupt edge.
+    assert_eq!(emulator.bus().ppu().stat_interrupt_count(), 1);
+
+    // The interrupt handler executed successfully.
+    assert_eq!(emulator.bus().read_byte(0xC000), 0x42);
+
+    assert_eq!(emulator.cpu().registers.pc, 0x004D);
+
+    // CPU interrupt servicing acknowledged the request.
+    assert_eq!(emulator.bus().read_byte(0xFF0F) & 0x02, 0);
+}

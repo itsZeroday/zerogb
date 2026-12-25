@@ -15,22 +15,26 @@ pub use timing::{
 pub const SCREEN_WIDTH: usize = 160;
 pub const SCREEN_HEIGHT: usize = 144;
 
-/// Hardware events generated during a PPU advancement.
+/// Hardware events generated during PPU advancement.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PpuEvents {
     pub vblank_entries: u32,
     pub completed_frames: u32,
+    pub stat_interrupts: u32,
 }
 
-/// Coordinates the LCD registers, timing engine,
+/// Coordinates LCD registers, timing, interrupts,
 /// and future rendering components.
 #[derive(Debug)]
 pub struct Ppu {
     registers: LcdRegisters,
     timing: PpuTiming,
 
+    stat_irq_line: bool,
+
     vblank_count: u64,
     completed_frames: u64,
+    stat_interrupt_count: u64,
 }
 
 impl Ppu {
@@ -40,8 +44,11 @@ impl Ppu {
             registers: LcdRegisters::post_boot(),
             timing: PpuTiming::new(),
 
+            stat_irq_line: false,
+
             vblank_count: 0,
             completed_frames: 0,
+            stat_interrupt_count: 0,
         }
     }
 
@@ -50,8 +57,11 @@ impl Ppu {
         self.registers.lcdc()
     }
 
-    /// Updates LCD control configuration.
-    pub fn write_lcdc(&mut self, value: u8) {
+    /// Updates LCD control.
+    ///
+    /// Returns true if the write generates a STAT
+    /// interrupt rising edge.
+    pub fn write_lcdc(&mut self, value: u8) -> bool {
         let was_enabled = self.lcd_enabled();
 
         self.registers.write_lcdc(value);
@@ -59,6 +69,8 @@ impl Ppu {
         if was_enabled != self.lcd_enabled() {
             self.timing.reset();
         }
+
+        self.refresh_stat_line()
     }
 
     /// Returns whether LCD operation is enabled.
@@ -76,12 +88,22 @@ impl Ppu {
         self.timing.ly()
     }
 
+    /// Returns the LCD line comparison register.
+    pub fn lyc(&self) -> u8 {
+        self.registers.read(0xFF45)
+    }
+
+    /// Returns whether LY matches LYC.
+    pub fn lyc_match(&self) -> bool {
+        self.ly() == self.lyc()
+    }
+
     /// Returns the current dot within the scanline.
     pub fn dot(&self) -> u32 {
         self.timing.dot()
     }
 
-    /// Returns the current PPU operating mode.
+    /// Returns the current operating mode.
     pub fn mode(&self) -> PpuMode {
         if self.lcd_enabled() {
             self.timing.mode()
@@ -90,14 +112,107 @@ impl Ppu {
         }
     }
 
+    /// Returns the complete LCD status register.
+    pub fn stat(&self) -> u8 {
+        let coincidence = if self.lyc_match() { 0x04 } else { 0x00 };
+
+        0x80 | self.registers.read(0xFF41) | coincidence | self.mode() as u8
+    }
+
+    /// Returns the current shared STAT interrupt signal.
+    pub fn stat_irq_line(&self) -> bool {
+        self.stat_irq_line
+    }
+
+    /// Returns the number of generated STAT rising edges.
+    pub fn stat_interrupt_count(&self) -> u64 {
+        self.stat_interrupt_count
+    }
+
     /// Returns the total number of VBlank entries.
     pub fn vblank_count(&self) -> u64 {
         self.vblank_count
     }
 
-    /// Returns the total number of completed frame periods.
+    /// Returns the number of completed frame periods.
     pub fn completed_frames(&self) -> u64 {
         self.completed_frames
+    }
+
+    /// Reads a memory-mapped LCD register.
+    pub fn read_register(&self, address: u16) -> u8 {
+        match address {
+            0xFF41 => self.stat(),
+            0xFF44 => self.ly(),
+
+            _ => self.registers.read(address),
+        }
+    }
+
+    /// Writes a memory-mapped LCD register.
+    ///
+    /// Returns true if the register write generates
+    /// a STAT interrupt.
+    pub fn write_register(&mut self, address: u16, value: u8) -> bool {
+        match address {
+            // LCD control can reset timing.
+            0xFF40 => self.write_lcdc(value),
+
+            // STAT and LYC writes can change the IRQ line.
+            0xFF41 | 0xFF45 => {
+                self.registers.write(address, value);
+
+                self.refresh_stat_line()
+            }
+
+            // LY is read-only.
+            0xFF44 => false,
+
+            // Other LCD configuration registers.
+            _ => {
+                self.registers.write(address, value);
+
+                false
+            }
+        }
+    }
+
+    /// Evaluates the combined STAT interrupt condition.
+    fn calculate_stat_line(&self) -> bool {
+        if !self.lcd_enabled() {
+            return false;
+        }
+
+        let selects = self.registers.read(0xFF41);
+
+        let lyc_active = selects & 0x40 != 0 && self.lyc_match();
+
+        let mode_mask = match self.mode() {
+            PpuMode::HBlank => 0x08,
+            PpuMode::VBlank => 0x10,
+            PpuMode::OamScan => 0x20,
+            PpuMode::Drawing => 0x00,
+        };
+
+        let mode_active = selects & mode_mask != 0;
+
+        lyc_active || mode_active
+    }
+
+    /// Refreshes the STAT signal and detects rising edges.
+    fn refresh_stat_line(&mut self) -> bool {
+        let previous = self.stat_irq_line;
+        let current = self.calculate_stat_line();
+
+        self.stat_irq_line = current;
+
+        let rising_edge = !previous && current;
+
+        if rising_edge {
+            self.stat_interrupt_count += 1;
+        }
+
+        rising_edge
     }
 
     /// Advances the PPU by the supplied hardware dots.
@@ -130,7 +245,7 @@ impl Ppu {
                 }
 
                 Some(TimingEvent::LyReset) => {
-                    // Future LYC/STAT evaluation.
+                    // LY changes without ending VBlank.
                 }
 
                 Some(TimingEvent::FrameCompleted) => {
@@ -139,6 +254,12 @@ impl Ppu {
                 }
 
                 None => break,
+            }
+
+            // Evaluate the combined signal after each
+            // meaningful hardware boundary.
+            if self.refresh_stat_line() {
+                events.stat_interrupts += 1;
             }
         }
 
@@ -330,6 +451,10 @@ mod tests {
         let mut batched = Ppu::post_boot();
         let mut single_dot = Ppu::post_boot();
 
+        // Enable HBlank, OAM, and LYC interrupt conditions.
+        batched.write_register(0xFF41, 0x68);
+        single_dot.write_register(0xFF41, 0x68);
+
         let total_dots = DOTS_PER_FRAME * 2 + DOTS_PER_SCANLINE * 50 + 123;
 
         let batch_events = batched.advance(total_dots);
@@ -342,6 +467,8 @@ mod tests {
             single_dot_events.vblank_entries += events.vblank_entries;
 
             single_dot_events.completed_frames += events.completed_frames;
+
+            single_dot_events.stat_interrupts += events.stat_interrupts;
         }
 
         assert_eq!(batch_events, single_dot_events);
@@ -351,6 +478,15 @@ mod tests {
         assert_eq!(batched.vblank_count(), single_dot.vblank_count());
 
         assert_eq!(batched.completed_frames(), single_dot.completed_frames());
+
+        assert_eq!(
+            batched.stat_interrupt_count(),
+            single_dot.stat_interrupt_count()
+        );
+
+        assert_eq!(batched.stat_irq_line(), single_dot.stat_irq_line());
+
+        assert!(batch_events.stat_interrupts > 0);
     }
 
     #[test]
@@ -365,5 +501,200 @@ mod tests {
 
         assert_eq!(events, PpuEvents::default());
         assert_eq!(ppu.timing, timing);
+    }
+    #[test]
+    fn stat_reports_mode_and_coincidence() {
+        let mut ppu = Ppu::post_boot();
+
+        // Bit 7, coincidence, and OAM mode.
+        assert_eq!(ppu.stat(), 0x86);
+
+        ppu.advance(80);
+
+        assert_eq!(ppu.stat(), 0x87);
+
+        ppu.advance(172);
+
+        assert_eq!(ppu.stat(), 0x84);
+
+        ppu.advance(204);
+
+        // LY is now 1, while LYC remains 0.
+        assert_eq!(ppu.ly(), 1);
+        assert_eq!(ppu.stat(), 0x82);
+    }
+
+    #[test]
+    fn stat_writes_preserve_read_only_bits() {
+        let mut ppu = Ppu::post_boot();
+
+        // All writable interrupt selections are enabled.
+        assert!(ppu.write_register(0xFF41, 0xFF));
+
+        assert_eq!(ppu.stat(), 0xFE);
+        assert_eq!(ppu.mode(), PpuMode::OamScan);
+
+        // Attempt to write only the read-only bits.
+        assert!(!ppu.write_register(0xFF41, 0x07));
+
+        assert_eq!(ppu.stat(), 0x86);
+        assert!(!ppu.stat_irq_line());
+    }
+
+    #[test]
+    fn hblank_stat_interrupt_uses_rising_edges() {
+        let mut ppu = Ppu::post_boot();
+
+        // Enable HBlank interrupt conditions.
+        assert!(!ppu.write_register(0xFF41, 0x08));
+
+        let events = ppu.advance(251);
+
+        assert_eq!(events.stat_interrupts, 0);
+
+        let events = ppu.advance(1);
+
+        assert_eq!(events.stat_interrupts, 1);
+        assert!(ppu.stat_irq_line());
+
+        // Remaining in HBlank must not generate another IRQ.
+        let events = ppu.advance(100);
+
+        assert_eq!(events.stat_interrupts, 0);
+
+        // Complete this line and enter the next HBlank.
+        let events = ppu.advance(104 + 252);
+
+        assert_eq!(events.stat_interrupts, 1);
+        assert_eq!(ppu.stat_interrupt_count(), 2);
+    }
+
+    #[test]
+    fn stat_blocking_between_hblank_and_oam() {
+        let mut ppu = Ppu::post_boot();
+
+        // Enable HBlank and OAM conditions.
+        assert!(ppu.write_register(0xFF41, 0x28));
+
+        assert!(ppu.stat_irq_line());
+
+        // Enter Drawing, causing the combined line to fall.
+        ppu.advance(80);
+
+        assert!(!ppu.stat_irq_line());
+
+        // Enter HBlank.
+        let events = ppu.advance(172);
+
+        assert_eq!(events.stat_interrupts, 1);
+        assert!(ppu.stat_irq_line());
+
+        // Enter OAM Scan without the signal going low.
+        let events = ppu.advance(204);
+
+        assert_eq!(events.stat_interrupts, 0);
+        assert_eq!(ppu.mode(), PpuMode::OamScan);
+        assert!(ppu.stat_irq_line());
+    }
+
+    #[test]
+    fn lyc_writes_can_generate_stat_interrupts() {
+        let mut ppu = Ppu::post_boot();
+
+        ppu.write_register(0xFF45, 1);
+
+        // LYC interrupt enabled, but LY != LYC.
+        assert!(!ppu.write_register(0xFF41, 0x40));
+
+        assert!(!ppu.lyc_match());
+
+        // Changing LYC to current LY causes a rising edge.
+        assert!(ppu.write_register(0xFF45, 0));
+
+        assert!(ppu.lyc_match());
+        assert!(ppu.stat_irq_line());
+
+        // Repeated identical write does not request again.
+        assert!(!ppu.write_register(0xFF45, 0));
+
+        // Break coincidence.
+        assert!(!ppu.write_register(0xFF45, 1));
+
+        assert!(!ppu.stat_irq_line());
+
+        // Reach scanline 1.
+        let events = ppu.advance(DOTS_PER_SCANLINE);
+
+        assert_eq!(events.stat_interrupts, 1);
+        assert!(ppu.lyc_match());
+        assert_eq!(ppu.stat_interrupt_count(), 2);
+    }
+
+    #[test]
+    fn vblank_and_stat_interrupts_are_independent() {
+        let mut ppu = Ppu::post_boot();
+
+        // Enable the VBlank-mode STAT interrupt condition.
+        ppu.write_register(0xFF41, 0x10);
+
+        let events = ppu.advance(DOTS_PER_SCANLINE * u32::from(VISIBLE_SCANLINES));
+
+        assert_eq!(events.vblank_entries, 1);
+        assert_eq!(events.stat_interrupts, 1);
+
+        assert_eq!(ppu.mode(), PpuMode::VBlank);
+
+        let events = ppu.advance(DOTS_PER_SCANLINE);
+
+        assert_eq!(events.vblank_entries, 0);
+        assert_eq!(events.stat_interrupts, 0);
+    }
+
+    #[test]
+    fn early_ly_reset_evaluates_stat_during_vblank() {
+        let mut ppu = Ppu::post_boot();
+
+        // Enable LYC comparison with LYC set to zero.
+        assert!(ppu.write_register(0xFF41, 0x40));
+
+        ppu.advance(DOTS_PER_SCANLINE * 153 + 3);
+
+        assert_eq!(ppu.ly(), 153);
+        assert!(!ppu.stat_irq_line());
+
+        let events = ppu.advance(1);
+
+        assert_eq!(ppu.ly(), 0);
+        assert_eq!(ppu.scanline(), 153);
+        assert_eq!(ppu.mode(), PpuMode::VBlank);
+
+        assert_eq!(events.stat_interrupts, 1);
+        assert!(ppu.stat_irq_line());
+    }
+
+    #[test]
+    fn lcd_disable_lowers_stat_interrupt_line() {
+        let mut ppu = Ppu::post_boot();
+
+        // OAM condition initially active.
+        assert!(ppu.write_register(0xFF41, 0x20));
+
+        assert!(ppu.stat_irq_line());
+
+        // Disable the LCD.
+        assert!(!ppu.write_register(0xFF40, 0x11));
+
+        assert!(!ppu.lcd_enabled());
+        assert!(!ppu.stat_irq_line());
+
+        let events = ppu.advance(DOTS_PER_FRAME);
+
+        assert_eq!(events.stat_interrupts, 0);
+
+        // Re-enable using our simplified startup model.
+        assert!(ppu.write_register(0xFF40, 0x91));
+
+        assert!(ppu.lcd_enabled());
+        assert!(ppu.stat_irq_line());
     }
 }

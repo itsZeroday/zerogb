@@ -6,6 +6,7 @@ const WRAM_SIZE: usize = 8 * 1024;
 const HRAM_SIZE: usize = 0x7F;
 const INTERRUPT_MASK: u8 = 0x1F;
 const VBLANK_INTERRUPT_MASK: u8 = 0x01;
+const STAT_INTERRUPT_MASK: u8 = 0x02;
 
 /// Connects the Game Boy's hardware components.
 #[derive(Debug)]
@@ -55,8 +56,7 @@ impl Bus {
     pub(crate) fn advance_cpu_cycles(&mut self, cycles: u32) {
         let dots = self.clock.advance(cycles, CpuSpeed::Normal);
 
-        // Independent CPU tests must remain isolated from
-        // production hardware behavior.
+        // Preserve independent CPU test isolation.
         #[cfg(test)]
         if self.flat_test_memory.is_some() {
             return;
@@ -66,6 +66,10 @@ impl Bus {
 
         if events.vblank_entries > 0 {
             self.request_interrupt(VBLANK_INTERRUPT_MASK);
+        }
+
+        if events.stat_interrupts > 0 {
+            self.request_interrupt(STAT_INTERRUPT_MASK);
         }
     }
     /// Enables a flat 64 KiB address space for isolated CPU tests.
@@ -107,9 +111,8 @@ impl Bus {
 
             0xFFFF => self.interrupt_enable,
 
-            // LCD control and scanline registers.
-            0xFF40 => self.ppu.lcdc(),
-            0xFF44 => self.ppu.ly(),
+            // LCD registers, excluding OAM DMA.
+            0xFF40..=0xFF45 | 0xFF47..=0xFF4B => self.ppu.read_register(address),
 
             _ => 0xFF,
         }
@@ -151,11 +154,14 @@ impl Bus {
             0xFFFF => {
                 self.interrupt_enable = value;
             }
-            // LCD control register.
-            0xFF40 => self.ppu.write_lcdc(value),
+            // LCD registers, excluding OAM DMA.
+            0xFF40..=0xFF45 | 0xFF47..=0xFF4B => {
+                let stat_requested = self.ppu.write_register(address, value);
 
-            // LY is a read-only hardware register.
-            0xFF44 => {}
+                if stat_requested {
+                    self.request_interrupt(STAT_INTERRUPT_MASK);
+                }
+            }
 
             _ => {}
         }
@@ -756,5 +762,115 @@ mod tests {
 
         assert_eq!(bus.ppu().ly(), 144);
         assert_eq!(bus.read_byte(0xFF0F) & 0x01, 1);
+    }
+    #[test]
+    fn routes_lcd_configuration_registers() {
+        let mut bus = create_test_bus();
+
+        let cases = [
+            (0xFF42, 0x00, 0x12), // SCY
+            (0xFF43, 0x00, 0x34), // SCX
+            (0xFF45, 0x00, 0x56), // LYC
+            (0xFF47, 0xFC, 0xE4), // BGP
+            (0xFF48, 0xFF, 0xA5), // OBP0
+            (0xFF49, 0xFF, 0x5A), // OBP1
+            (0xFF4A, 0x00, 0x78), // WY
+            (0xFF4B, 0x00, 0x9A), // WX
+        ];
+
+        for (address, initial, value) in cases {
+            assert_eq!(bus.read_byte(address), initial);
+
+            bus.write_byte(address, value);
+
+            assert_eq!(bus.read_byte(address), value);
+        }
+
+        // DMA must remain outside ordinary LCD register routing.
+        assert_eq!(bus.read_byte(0xFF46), 0xFF);
+
+        bus.write_byte(0xFF46, 0x12);
+
+        assert_eq!(bus.read_byte(0xFF46), 0xFF);
+    }
+
+    #[test]
+    fn requests_stat_interrupt_from_register_write() {
+        let mut bus = create_test_bus();
+
+        // Initial LY and LYC both equal zero.
+        assert_eq!(bus.read_byte(0xFF0F) & 0x02, 0);
+
+        // Enable LYC coincidence interrupts.
+        bus.write_byte(0xFF41, 0x40);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x02, 0x02);
+
+        // The interrupt is requested even though IE is disabled.
+        assert_eq!(bus.pending_interrupts(), 0);
+
+        // Acknowledge the request.
+        bus.write_byte(0xFF0F, 0);
+
+        // Same configuration: no new rising edge.
+        bus.write_byte(0xFF41, 0x40);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x02, 0);
+
+        // Break and restore coincidence.
+        bus.write_byte(0xFF45, 1);
+        bus.write_byte(0xFF45, 0);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x02, 0x02);
+    }
+
+    #[test]
+    fn requests_stat_interrupt_from_timing_transition() {
+        let mut bus = create_test_bus();
+
+        // Enable HBlank interrupts.
+        bus.write_byte(0xFF41, 0x08);
+
+        bus.advance_cpu_cycles(248);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x02, 0);
+
+        // Enter HBlank.
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x02, 0x02);
+
+        // Clear IF while the signal is still high.
+        bus.write_byte(0xFF0F, 0);
+
+        bus.advance_cpu_cycles(100);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x02, 0);
+
+        // Enter the following scanline's HBlank.
+        bus.advance_cpu_cycles(104 + 252);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x02, 0x02);
+    }
+
+    #[test]
+    fn requests_vblank_and_stat_interrupts_together() {
+        let mut bus = create_test_bus();
+
+        // Enable VBlank-mode STAT interrupts.
+        bus.write_byte(0xFF41, 0x10);
+
+        bus.advance_cpu_cycles(456 * 144);
+
+        // Both independent interrupt flags must be requested.
+        assert_eq!(bus.read_byte(0xFF0F) & 0x03, 0x03);
+
+        // Clear both requests.
+        bus.write_byte(0xFF0F, 0);
+
+        bus.advance_cpu_cycles(456);
+
+        // Neither should repeatedly trigger during VBlank.
+        assert_eq!(bus.read_byte(0xFF0F) & 0x03, 0);
     }
 }
