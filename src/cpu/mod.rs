@@ -8,7 +8,7 @@ use crate::bus::Bus;
 use crate::model::Model;
 
 use error::CpuError;
-use instructions::{IndirectAddress, Instruction};
+use instructions::{HighAddress, IndirectAddress, Instruction};
 use registers::Registers;
 
 #[derive(Debug, Default)]
@@ -73,7 +73,7 @@ impl Cpu {
         self.total_cycles
     }
 
-    /// Resolves an indirect addressing mode into a memory address.
+    /// Resolves an indirect addressing mode.
     fn indirect_address(&self, mode: IndirectAddress) -> u16 {
         match mode {
             IndirectAddress::BC => self.registers.bc(),
@@ -85,7 +85,7 @@ impl Cpu {
         }
     }
 
-    /// Applies any register adjustment after a memory access.
+    /// Applies register adjustment after a memory access.
     fn finish_indirect_access(&mut self, mode: IndirectAddress) {
         match mode {
             IndirectAddress::HLIncrement => {
@@ -102,6 +102,19 @@ impl Cpu {
 
             IndirectAddress::BC | IndirectAddress::DE | IndirectAddress::HL => {}
         }
+    }
+
+    /// Resolves a high-memory address and instruction timing.
+    fn high_address(&mut self, bus: &Bus, mode: HighAddress) -> (u16, u32) {
+        let (offset, cycles) = match mode {
+            HighAddress::Immediate => (self.fetch_byte(bus), 12),
+
+            HighAddress::RegisterC => (self.registers.c, 8),
+        };
+
+        let address = 0xFF00 + u16::from(offset);
+
+        (address, cycles)
     }
 
     /// Fetches, decodes, and executes one instruction.
@@ -182,6 +195,52 @@ impl Cpu {
                 bus.write_byte(location, value);
 
                 12
+            }
+
+            Instruction::LoadAccumulatorAbsolute => {
+                let address = self.fetch_word(bus);
+
+                self.registers.a = bus.read_byte(address);
+
+                16
+            }
+
+            Instruction::StoreAccumulatorAbsolute => {
+                let address = self.fetch_word(bus);
+
+                bus.write_byte(address, self.registers.a);
+
+                16
+            }
+
+            Instruction::LoadAccumulatorHigh(mode) => {
+                let (address, cycles) = self.high_address(bus, mode);
+
+                self.registers.a = bus.read_byte(address);
+
+                cycles
+            }
+
+            Instruction::StoreAccumulatorHigh(mode) => {
+                let (address, cycles) = self.high_address(bus, mode);
+
+                bus.write_byte(address, self.registers.a);
+
+                cycles
+            }
+
+            Instruction::StoreStackPointerAbsolute => {
+                let address = self.fetch_word(bus);
+
+                bus.write_word(address, self.registers.sp);
+
+                20
+            }
+
+            Instruction::LoadStackPointerFromHl => {
+                self.registers.sp = self.registers.hl();
+
+                8
             }
 
             Instruction::JumpAbsolute => {
@@ -949,5 +1008,178 @@ mod tests {
 
         assert_eq!(cpu.registers.a, expected);
         assert_eq!(cpu.registers.hl(), 0xFFFF);
+    }
+    #[test]
+    fn executes_absolute_accumulator_store() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0x42;
+        cpu.registers.set_f(0xF0);
+
+        // LD ($C123), A
+        bus.write_byte(0xC000, 0xEA);
+        bus.write_byte(0xC001, 0x23);
+        bus.write_byte(0xC002, 0xC1);
+
+        assert_eq!(cpu.step(&mut bus), Ok(16));
+
+        assert_eq!(bus.read_byte(0xC123), 0x42);
+        assert_eq!(cpu.registers.a, 0x42);
+        assert_eq!(cpu.registers.pc, 0xC003);
+        assert_eq!(cpu.registers.f(), 0xF0);
+    }
+
+    #[test]
+    fn executes_absolute_accumulator_load() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_f(0xB0);
+
+        // LD A, ($C123)
+        bus.write_byte(0xC000, 0xFA);
+        bus.write_byte(0xC001, 0x23);
+        bus.write_byte(0xC002, 0xC1);
+
+        bus.write_byte(0xC123, 0x42);
+
+        assert_eq!(cpu.step(&mut bus), Ok(16));
+
+        assert_eq!(cpu.registers.a, 0x42);
+        assert_eq!(cpu.registers.pc, 0xC003);
+        assert_eq!(cpu.registers.f(), 0xB0);
+        assert_eq!(bus.read_byte(0xC123), 0x42);
+    }
+    #[test]
+    fn executes_high_memory_immediate_store() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0x42;
+        cpu.registers.set_f(0xF0);
+
+        // LDH ($80), A
+        bus.write_byte(0xC000, 0xE0);
+        bus.write_byte(0xC001, 0x80);
+
+        assert_eq!(cpu.step(&mut bus), Ok(12));
+
+        assert_eq!(bus.read_byte(0xFF80), 0x42);
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert_eq!(cpu.registers.a, 0x42);
+        assert_eq!(cpu.registers.f(), 0xF0);
+    }
+
+    #[test]
+    fn executes_high_memory_immediate_load() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_f(0xF0);
+
+        // LDH A, ($80)
+        bus.write_byte(0xC000, 0xF0);
+        bus.write_byte(0xC001, 0x80);
+
+        bus.write_byte(0xFF80, 0x42);
+
+        assert_eq!(cpu.step(&mut bus), Ok(12));
+
+        assert_eq!(cpu.registers.a, 0x42);
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert_eq!(cpu.registers.f(), 0xF0);
+    }
+
+    #[test]
+    fn executes_high_memory_register_store() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0x42;
+        cpu.registers.c = 0x80;
+        cpu.registers.set_f(0xF0);
+
+        // LD (C), A
+        bus.write_byte(0xC000, 0xE2);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(bus.read_byte(0xFF80), 0x42);
+        assert_eq!(cpu.registers.pc, 0xC001);
+        assert_eq!(cpu.registers.c, 0x80);
+        assert_eq!(cpu.registers.f(), 0xF0);
+    }
+
+    #[test]
+    fn executes_high_memory_register_load() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.c = 0x80;
+        cpu.registers.set_f(0xF0);
+
+        // LD A, (C)
+        bus.write_byte(0xC000, 0xF2);
+
+        bus.write_byte(0xFF80, 0x42);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.a, 0x42);
+        assert_eq!(cpu.registers.pc, 0xC001);
+        assert_eq!(cpu.registers.c, 0x80);
+        assert_eq!(cpu.registers.f(), 0xF0);
+    }
+    #[test]
+    fn stores_stack_pointer_at_absolute_address() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.sp = 0xFFFE;
+        cpu.registers.set_f(0xF0);
+
+        // LD ($C123), SP
+        bus.write_byte(0xC000, 0x08);
+        bus.write_byte(0xC001, 0x23);
+        bus.write_byte(0xC002, 0xC1);
+
+        assert_eq!(cpu.step(&mut bus), Ok(20));
+
+        assert_eq!(bus.read_byte(0xC123), 0xFE);
+        assert_eq!(bus.read_byte(0xC124), 0xFF);
+        assert_eq!(bus.read_word(0xC123), 0xFFFE);
+
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+        assert_eq!(cpu.registers.pc, 0xC003);
+        assert_eq!(cpu.registers.f(), 0xF0);
+    }
+
+    #[test]
+    fn loads_stack_pointer_from_hl() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.set_hl(0xDFFF);
+        cpu.registers.sp = 0xFFFE;
+        cpu.registers.set_f(0xF0);
+
+        // LD SP, HL
+        bus.write_byte(0xC000, 0xF9);
+
+        assert_eq!(cpu.step(&mut bus), Ok(8));
+
+        assert_eq!(cpu.registers.sp, 0xDFFF);
+        assert_eq!(cpu.registers.hl(), 0xDFFF);
+        assert_eq!(cpu.registers.pc, 0xC001);
+        assert_eq!(cpu.registers.f(), 0xF0);
     }
 }

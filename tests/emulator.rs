@@ -190,3 +190,112 @@ fn cpu_memory_operations_respect_bus_mirroring() {
     assert_eq!(emulator.bus().read_byte(0xC123), 0x42);
     assert_eq!(emulator.bus().read_byte(0xE123), 0x42);
 }
+#[test]
+fn executes_absolute_and_high_memory_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x3E, 0x42, // LD A, $42
+        0xEA, 0x23, 0xC1, // LD ($C123), A
+        0x3E, 0x00, // LD A, $00
+        0xFA, 0x23, 0xC1, // LD A, ($C123)
+        0xE0, 0x80, // LDH ($80), A
+        0x0E, 0x80, // LD C, $80
+        0x3E, 0x00, // LD A, $00
+        0xF2, // LD A, (C)
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(8);
+
+    assert_eq!(result.instructions, 8);
+    assert_eq!(result.cycles, 84);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.bus().read_byte(0xC123), 0x42);
+    assert_eq!(emulator.bus().read_byte(0xFF80), 0x42);
+
+    let registers = &emulator.cpu().registers;
+
+    assert_eq!(registers.a, 0x42);
+    assert_eq!(registers.c, 0x80);
+    assert_eq!(registers.f(), 0x80);
+    assert_eq!(registers.pc, 0x0111);
+}
+#[test]
+fn cpu_configures_interrupt_registers() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x3E, 0x05, // LD A, $05
+        0xE0, 0xFF, // LDH ($FF), A
+        0x3E, 0x07, // LD A, $07
+        0xE0, 0x0F, // LDH ($0F), A
+        0xF0, 0x0F, // LDH A, ($0F)
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(5);
+
+    assert_eq!(result.instructions, 5);
+    assert_eq!(result.cycles, 52);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.bus().read_byte(0xFFFF), 0x05);
+    assert_eq!(emulator.bus().read_byte(0xFF0F), 0xE7);
+    assert_eq!(emulator.bus().pending_interrupts(), 0x05);
+
+    assert_eq!(emulator.cpu().registers.a, 0xE7);
+    assert_eq!(emulator.cpu().registers.f(), 0x80);
+}
+#[test]
+fn executes_stack_pointer_transfer_program() {
+    let mut rom = vec![0; 32 * 1024];
+
+    let program = [
+        0x21, 0xFF, 0xDF, // LD HL, $DFFF
+        0xF9, // LD SP, HL
+        0x08, 0x23, 0xC1, // LD ($C123), SP
+    ];
+
+    let start = 0x0100;
+    let end = start + program.len();
+
+    rom[start..end].copy_from_slice(&program);
+
+    let cartridge = Cartridge::new(rom).unwrap();
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    let result = emulator.run(3);
+
+    assert_eq!(result.instructions, 3);
+    assert_eq!(result.cycles, 40);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    assert_eq!(emulator.cpu().registers.sp, 0xDFFF);
+    assert_eq!(emulator.cpu().registers.hl(), 0xDFFF);
+
+    assert_eq!(emulator.bus().read_byte(0xC123), 0xFF);
+    assert_eq!(emulator.bus().read_byte(0xC124), 0xDF);
+    assert_eq!(emulator.bus().read_word(0xC123), 0xDFFF);
+
+    assert_eq!(emulator.cpu().registers.f(), 0x80);
+    assert_eq!(emulator.cpu().registers.pc, 0x0107);
+}

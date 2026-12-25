@@ -12,6 +12,13 @@ pub enum IndirectAddress {
     HLDecrement,
 }
 
+/// Addressing modes that access high memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighAddress {
+    Immediate,
+    RegisterC,
+}
+
 /// Instructions currently supported by the processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
@@ -36,6 +43,15 @@ pub enum Instruction {
     },
 
     StoreImmediateToHl,
+
+    LoadAccumulatorAbsolute,
+    StoreAccumulatorAbsolute,
+
+    LoadAccumulatorHigh(HighAddress),
+    StoreAccumulatorHigh(HighAddress),
+
+    StoreStackPointerAbsolute,
+    LoadStackPointerFromHl,
 
     JumpAbsolute,
 }
@@ -106,7 +122,7 @@ impl Instruction {
             // Immediate memory store.
             0x36 => Some(Self::StoreImmediateToHl),
 
-            // HALT is not a load instruction.
+            // HALT remains unsupported.
             0x76 => None,
 
             // Register and indirect HL loads.
@@ -131,6 +147,24 @@ impl Instruction {
                     }),
                 }
             }
+
+            // Absolute accumulator operations.
+            0xEA => Some(Self::StoreAccumulatorAbsolute),
+            0xFA => Some(Self::LoadAccumulatorAbsolute),
+
+            // High-memory immediate addressing.
+            0xE0 => Some(Self::StoreAccumulatorHigh(HighAddress::Immediate)),
+
+            0xF0 => Some(Self::LoadAccumulatorHigh(HighAddress::Immediate)),
+
+            // High-memory register addressing.
+            0xE2 => Some(Self::StoreAccumulatorHigh(HighAddress::RegisterC)),
+
+            0xF2 => Some(Self::LoadAccumulatorHigh(HighAddress::RegisterC)),
+
+            // Stack pointer transfers.
+            0x08 => Some(Self::StoreStackPointerAbsolute),
+            0xF9 => Some(Self::LoadStackPointerFromHl),
 
             // Control flow.
             0xC3 => Some(Self::JumpAbsolute),
@@ -199,12 +233,12 @@ mod tests {
     }
 
     #[test]
-    fn supports_exactly_eighty_five_primary_opcodes() {
+    fn supports_exactly_ninety_three_primary_opcodes() {
         let supported = (0u8..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(supported, 85);
+        assert_eq!(supported, 93);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -343,6 +377,57 @@ mod tests {
         assert_eq!(
             Instruction::decode(0x36),
             Some(Instruction::StoreImmediateToHl)
+        );
+    }
+    #[test]
+    fn decodes_absolute_accumulator_operations() {
+        assert_eq!(
+            Instruction::decode(0xEA),
+            Some(Instruction::StoreAccumulatorAbsolute)
+        );
+
+        assert_eq!(
+            Instruction::decode(0xFA),
+            Some(Instruction::LoadAccumulatorAbsolute)
+        );
+    }
+
+    #[test]
+    fn decodes_high_memory_operations() {
+        let cases = [
+            (
+                0xE0,
+                Instruction::StoreAccumulatorHigh(HighAddress::Immediate),
+            ),
+            (
+                0xF0,
+                Instruction::LoadAccumulatorHigh(HighAddress::Immediate),
+            ),
+            (
+                0xE2,
+                Instruction::StoreAccumulatorHigh(HighAddress::RegisterC),
+            ),
+            (
+                0xF2,
+                Instruction::LoadAccumulatorHigh(HighAddress::RegisterC),
+            ),
+        ];
+
+        for (opcode, instruction) in cases {
+            assert_eq!(Instruction::decode(opcode), Some(instruction));
+        }
+    }
+
+    #[test]
+    fn decodes_stack_pointer_transfers() {
+        assert_eq!(
+            Instruction::decode(0x08),
+            Some(Instruction::StoreStackPointerAbsolute)
+        );
+
+        assert_eq!(
+            Instruction::decode(0xF9),
+            Some(Instruction::LoadStackPointerFromHl)
         );
     }
 }
