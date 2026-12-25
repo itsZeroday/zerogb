@@ -2,9 +2,11 @@
 
 mod registers;
 mod timing;
+mod video_memory;
 
 use registers::LcdRegisters;
 use timing::{PpuTiming, TimingEvent};
+use video_memory::VideoMemory;
 
 pub use timing::{
     DOTS_PER_FRAME, DOTS_PER_SCANLINE, DRAWING_DOTS, OAM_SCAN_DOTS, PpuMode, SCANLINES_PER_FRAME,
@@ -35,6 +37,7 @@ pub struct Ppu {
     vblank_count: u64,
     completed_frames: u64,
     stat_interrupt_count: u64,
+    video_memory: VideoMemory,
 }
 
 impl Ppu {
@@ -43,6 +46,7 @@ impl Ppu {
         Self {
             registers: LcdRegisters::post_boot(),
             timing: PpuTiming::new(),
+            video_memory: VideoMemory::new(),
 
             stat_irq_line: false,
 
@@ -264,6 +268,68 @@ impl Ppu {
         }
 
         events
+    }
+    /// Returns the currently selected CPU VRAM bank.
+    pub fn selected_vram_bank(&self) -> u8 {
+        self.video_memory.selected_vram_bank()
+    }
+
+    /// Selects the CPU-accessible VRAM bank.
+    pub(crate) fn select_vram_bank(&mut self, value: u8) {
+        self.video_memory.select_vram_bank(value);
+    }
+
+    /// Returns an unrestricted read-only VRAM bank.
+    ///
+    /// Intended for rendering and debugging, not CPU memory access.
+    pub fn vram_bank(&self, bank: usize) -> Option<&[u8]> {
+        self.video_memory.vram_bank(bank)
+    }
+
+    /// Returns unrestricted read-only OAM.
+    ///
+    /// Intended for rendering and debugging, not CPU memory access.
+    pub fn oam_bytes(&self) -> &[u8] {
+        self.video_memory.oam_bytes()
+    }
+    /// Returns whether the CPU can currently access VRAM.
+    pub fn cpu_can_access_vram(&self) -> bool {
+        !self.lcd_enabled() || self.read_register(0xFF41) & 0b11 != 3
+    }
+
+    /// Returns whether the CPU can currently access OAM.
+    pub fn cpu_can_access_oam(&self) -> bool {
+        !self.lcd_enabled() || self.read_register(0xFF41) & 0b11 < 2
+    }
+    /// Writes VRAM through the CPU memory interface.
+    pub(crate) fn write_vram(&mut self, address: u16, value: u8) {
+        if self.cpu_can_access_vram() {
+            self.video_memory.write_vram(address, value);
+        }
+    }
+    /// Reads VRAM through the CPU memory interface.
+    pub(crate) fn read_vram(&self, address: u16) -> u8 {
+        if !self.cpu_can_access_vram() {
+            return 0xFF;
+        }
+
+        self.video_memory.read_vram(address)
+    }
+
+    /// Reads OAM through the CPU memory interface.
+    pub(crate) fn read_oam(&self, address: u16) -> u8 {
+        if !self.cpu_can_access_oam() {
+            return 0xFF;
+        }
+
+        self.video_memory.read_oam(address)
+    }
+
+    /// Writes OAM through the CPU memory interface.
+    pub(crate) fn write_oam(&mut self, address: u16, value: u8) {
+        if self.cpu_can_access_oam() {
+            self.video_memory.write_oam(address, value);
+        }
     }
 }
 #[cfg(test)]

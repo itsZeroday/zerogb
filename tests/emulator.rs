@@ -1394,3 +1394,39 @@ fn executes_program_from_switched_mbc3_rom_bank() {
     assert_eq!(emulator.cpu().registers.a, 0x42);
     assert_eq!(emulator.cpu().registers.pc, 0x4002);
 }
+#[test]
+fn cpu_writes_vram_banks_and_oam() {
+    let mut emulator = create_cgb_speed_test_emulator(&[
+        0x3E, 0x00, // LD A, $00
+        0xE0, 0x40, // Disable LCD
+        0x21, 0x00, 0x80, // LD HL, $8000
+        0x36, 0x12, // LD (HL), $12
+        0x3E, 0x01, // LD A, $01
+        0xE0, 0x4F, // Select VRAM bank 1
+        0x36, 0x34, // LD (HL), $34
+        0x21, 0x00, 0xFE, // LD HL, $FE00
+        0x36, 0x56, // LD (HL), $56
+        0x7E, // LD A, (HL)
+    ]);
+
+    let result = emulator.run(10);
+
+    assert_eq!(result.instructions, 10);
+    assert_eq!(result.cycles, 108);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit);
+
+    let ppu = emulator.bus().ppu();
+
+    assert!(!ppu.lcd_enabled());
+
+    assert_eq!(ppu.selected_vram_bank(), 1);
+
+    assert_eq!(ppu.vram_bank(0).unwrap()[0], 0x12);
+    assert_eq!(ppu.vram_bank(1).unwrap()[0], 0x34);
+
+    assert_eq!(ppu.oam_bytes()[0], 0x56);
+
+    assert_eq!(emulator.cpu().registers.a, 0x56);
+    assert_eq!(emulator.cpu().registers.pc, 0x0115);
+}

@@ -17,6 +17,8 @@ const KEY1_ADDRESS: u16 = 0xFF4D;
 const KEY1_SPEED_MASK: u8 = 0x80;
 const KEY1_PREPARE_MASK: u8 = 0x01;
 const KEY1_UNUSED_MASK: u8 = 0x7E;
+const VBK_ADDRESS: u16 = 0xFF4F;
+const VBK_UNUSED_MASK: u8 = 0xFE;
 
 /// Connects the Game Boy's hardware components.
 #[derive(Debug)]
@@ -34,6 +36,7 @@ pub struct Bus {
     cpu_speed: CpuSpeed,
     speed_switch_armed: bool,
     cgb_features_enabled: bool,
+    cgb_hardware: bool,
 
     ppu: Ppu,
     timer: Timer,
@@ -66,6 +69,7 @@ impl Bus {
             cpu_speed: CpuSpeed::Normal,
             speed_switch_armed: false,
             cgb_features_enabled,
+            cgb_hardware: matches!(model, Model::Cgb),
 
             ppu: Ppu::post_boot(),
             timer: Timer::new(model),
@@ -208,6 +212,7 @@ impl Bus {
     }
 
     /// Reads a byte from the CPU address space.
+    /// Reads a byte from the CPU address space.
     pub fn read_byte(&self, address: u16) -> u8 {
         #[cfg(test)]
         if let Some(memory) = &self.flat_test_memory {
@@ -218,6 +223,9 @@ impl Bus {
             // Cartridge ROM.
             0x0000..=0x7FFF => self.cartridge.read_byte(address),
 
+            // Video RAM.
+            0x8000..=0x9FFF => self.ppu.read_vram(address),
+
             // External cartridge RAM.
             0xA000..=0xBFFF => self.cartridge.read_byte(address),
 
@@ -226,6 +234,12 @@ impl Bus {
 
             // Echo RAM.
             0xE000..=0xFDFF => self.wram[(address - 0xE000) as usize],
+
+            // Object Attribute Memory.
+            0xFE00..=0xFE9F => self.ppu.read_oam(address),
+
+            // Unusable memory.
+            0xFEA0..=0xFEFF => 0xFF,
 
             // Hardware timer registers.
             0xFF04..=0xFF07 => self.timer.read_register(address),
@@ -238,6 +252,9 @@ impl Bus {
 
             // CGB speed-switching register.
             KEY1_ADDRESS => self.read_key1(),
+
+            // CGB VRAM bank selection.
+            VBK_ADDRESS => self.read_vbk(),
 
             // High RAM.
             0xFF80..=0xFFFE => self.hram[(address - 0xFF80) as usize],
@@ -264,6 +281,11 @@ impl Bus {
                 self.cartridge.write_byte(address, value);
             }
 
+            // Video RAM.
+            0x8000..=0x9FFF => {
+                self.ppu.write_vram(address, value);
+            }
+
             // External cartridge RAM.
             0xA000..=0xBFFF => {
                 self.cartridge.write_byte(address, value);
@@ -278,6 +300,14 @@ impl Bus {
             0xE000..=0xFDFF => {
                 self.wram[(address - 0xE000) as usize] = value;
             }
+
+            // Object Attribute Memory.
+            0xFE00..=0xFE9F => {
+                self.ppu.write_oam(address, value);
+            }
+
+            // Ignore writes to unusable memory.
+            0xFEA0..=0xFEFF => {}
 
             // Hardware timer registers.
             0xFF04..=0xFF07 => {
@@ -300,6 +330,9 @@ impl Bus {
 
             // CGB speed-switching register.
             KEY1_ADDRESS => self.write_key1(value),
+
+            // CGB VRAM bank selection.
+            VBK_ADDRESS => self.write_vbk(value),
 
             // High RAM.
             0xFF80..=0xFFFE => {
@@ -355,6 +388,26 @@ impl Bus {
     /// Returns a read-only reference to the loaded cartridge.
     pub fn cartridge(&self) -> &Cartridge {
         &self.cartridge
+    }
+
+    /// Reads the CGB VRAM bank selection register.
+    fn read_vbk(&self) -> u8 {
+        if !self.cgb_hardware {
+            return 0xFF;
+        }
+
+        if !self.cgb_features_enabled {
+            return VBK_UNUSED_MASK;
+        }
+
+        VBK_UNUSED_MASK | self.ppu.selected_vram_bank()
+    }
+
+    /// Writes the CGB VRAM bank selection register.
+    fn write_vbk(&mut self, value: u8) {
+        if self.cgb_features_enabled {
+            self.ppu.select_vram_bank(value);
+        }
     }
 }
 #[cfg(test)]
@@ -412,7 +465,8 @@ mod tests {
     fn returns_ff_for_unimplemented_memory() {
         let bus = create_test_bus();
 
-        assert_eq!(bus.read_byte(0x8000), 0xFF);
+        assert_eq!(bus.read_byte(0xFEA0), 0xFF);
+        assert_eq!(bus.read_byte(0xFEFF), 0xFF);
         assert_eq!(bus.read_byte(0xFF7F), 0xFF);
     }
 
@@ -420,9 +474,13 @@ mod tests {
     fn ignores_writes_to_unimplemented_memory() {
         let mut bus = create_test_bus();
 
-        bus.write_byte(0x8000, 0x42);
+        bus.write_byte(0xFEA0, 0x42);
+        bus.write_byte(0xFEFF, 0x24);
+        bus.write_byte(0xFF7F, 0xAB);
 
-        assert_eq!(bus.read_byte(0x8000), 0xFF);
+        assert_eq!(bus.read_byte(0xFEA0), 0xFF);
+        assert_eq!(bus.read_byte(0xFEFF), 0xFF);
+        assert_eq!(bus.read_byte(0xFF7F), 0xFF);
     }
     #[test]
     fn initializes_wram_to_zero() {
@@ -515,11 +573,14 @@ mod tests {
     fn echo_ram_does_not_extend_into_oam() {
         let mut bus = create_test_bus();
 
+        // Disable LCD to permit OAM access.
+        bus.write_byte(0xFF40, 0x00);
+
         bus.write_byte(0xDE00, 0x42);
         bus.write_byte(0xFE00, 0xAB);
 
         assert_eq!(bus.read_byte(0xDE00), 0x42);
-        assert_eq!(bus.read_byte(0xFE00), 0xFF);
+        assert_eq!(bus.read_byte(0xFE00), 0xAB);
     }
     #[test]
     fn initializes_hram_to_zero() {
@@ -1267,5 +1328,278 @@ mod tests {
         assert_eq!(bus.read_byte(0xFF05), 2);
 
         assert_eq!(bus.clock().total_dots() - initial_dots, 16);
+    }
+    #[test]
+    fn initializes_video_memory_to_zero() {
+        let bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        let bank_zero = bus.ppu().vram_bank(0).unwrap();
+        let bank_one = bus.ppu().vram_bank(1).unwrap();
+
+        assert_eq!(bank_zero.len(), 8192);
+        assert_eq!(bank_one.len(), 8192);
+        assert_eq!(bus.ppu().oam_bytes().len(), 160);
+
+        assert!(bank_zero.iter().all(|&byte| byte == 0));
+        assert!(bank_one.iter().all(|&byte| byte == 0));
+        assert!(bus.ppu().oam_bytes().iter().all(|&byte| byte == 0));
+
+        assert!(bus.ppu().vram_bank(2).is_none());
+
+        assert_eq!(bus.read_byte(0xFF4F), 0xFE);
+        assert_eq!(bus.ppu().selected_vram_bank(), 0);
+    }
+    #[test]
+    fn reads_and_writes_vram_boundaries() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0x00);
+
+        bus.write_byte(0x8000, 0x12);
+        bus.write_byte(0x97FF, 0x34);
+        bus.write_byte(0x9800, 0x56);
+        bus.write_byte(0x9FFF, 0x78);
+
+        assert_eq!(bus.read_byte(0x8000), 0x12);
+        assert_eq!(bus.read_byte(0x97FF), 0x34);
+        assert_eq!(bus.read_byte(0x9800), 0x56);
+        assert_eq!(bus.read_byte(0x9FFF), 0x78);
+    }
+    #[test]
+    fn preserves_independent_vram_banks() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0x00);
+
+        // Bank zero.
+        bus.write_byte(0xFF4F, 0x00);
+        bus.write_byte(0x8000, 0x12);
+        bus.write_byte(0x9FFF, 0x34);
+
+        // Bank one.
+        bus.write_byte(0xFF4F, 0x01);
+
+        assert_eq!(bus.read_byte(0xFF4F), 0xFF);
+        assert_eq!(bus.read_byte(0x8000), 0x00);
+
+        bus.write_byte(0x8000, 0x56);
+        bus.write_byte(0x9FFF, 0x78);
+
+        // Return to bank zero.
+        bus.write_byte(0xFF4F, 0x00);
+
+        assert_eq!(bus.read_byte(0xFF4F), 0xFE);
+        assert_eq!(bus.read_byte(0x8000), 0x12);
+        assert_eq!(bus.read_byte(0x9FFF), 0x34);
+
+        // Inspect bank one without switching CPU banks.
+        let bank_one = bus.ppu().vram_bank(1).unwrap();
+
+        assert_eq!(bank_one[0], 0x56);
+        assert_eq!(bank_one[8191], 0x78);
+
+        assert_eq!(bus.ppu().selected_vram_bank(), 0);
+    }
+    #[test]
+    fn vbk_only_uses_bit_zero() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF4F, 0xFE);
+
+        assert_eq!(bus.read_byte(0xFF4F), 0xFE);
+        assert_eq!(bus.ppu().selected_vram_bank(), 0);
+
+        bus.write_byte(0xFF4F, 0xFF);
+
+        assert_eq!(bus.read_byte(0xFF4F), 0xFF);
+        assert_eq!(bus.ppu().selected_vram_bank(), 1);
+
+        bus.write_byte(0xFF4F, 0x80);
+
+        assert_eq!(bus.read_byte(0xFF4F), 0xFE);
+        assert_eq!(bus.ppu().selected_vram_bank(), 0);
+    }
+    #[test]
+    fn dmg_mode_cannot_select_second_vram_bank() {
+        let cases = [
+            (Model::Dmg, 0x00, 0xFF),
+            (Model::Dmg, 0x80, 0xFF),
+            (Model::Cgb, 0x00, 0xFE),
+        ];
+
+        for (model, cgb_flag, expected_vbk) in cases {
+            let mut bus = create_speed_switch_test_bus(model, cgb_flag);
+
+            bus.write_byte(0xFF40, 0x00);
+
+            bus.write_byte(0x8000, 0x42);
+            bus.write_byte(0xFF4F, 0x01);
+
+            assert_eq!(bus.read_byte(0xFF4F), expected_vbk);
+            assert_eq!(bus.ppu().selected_vram_bank(), 0);
+            assert_eq!(bus.read_byte(0x8000), 0x42);
+
+            assert_eq!(bus.ppu().vram_bank(1).unwrap()[0], 0x00);
+        }
+    }
+    #[test]
+    fn vram_access_follows_ppu_modes() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        // Initial mode: OAM scan.
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 2);
+
+        bus.write_byte(0x8000, 0x12);
+
+        assert!(bus.ppu().cpu_can_access_vram());
+        assert_eq!(bus.read_byte(0x8000), 0x12);
+
+        // Enter Mode 3.
+        bus.advance_cpu_cycles(80);
+
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 3);
+        assert!(!bus.ppu().cpu_can_access_vram());
+
+        bus.write_byte(0x8000, 0x99);
+
+        assert_eq!(bus.read_byte(0x8000), 0xFF);
+
+        // Underlying memory remains unchanged.
+        assert_eq!(bus.ppu().vram_bank(0).unwrap()[0], 0x12);
+
+        // Enter HBlank.
+        bus.advance_cpu_cycles(172);
+
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 0);
+        assert!(bus.ppu().cpu_can_access_vram());
+        assert_eq!(bus.read_byte(0x8000), 0x12);
+
+        bus.write_byte(0x8000, 0x34);
+
+        // Enter VBlank.
+        bus.advance_cpu_cycles(456 * 144 - 252);
+
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 1);
+        assert!(bus.ppu().cpu_can_access_vram());
+
+        assert_eq!(bus.read_byte(0x8000), 0x34);
+
+        bus.write_byte(0x8000, 0x56);
+
+        assert_eq!(bus.read_byte(0x8000), 0x56);
+    }
+    #[test]
+    fn reads_and_writes_oam_boundaries() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0x00);
+
+        bus.write_byte(0xFE00, 0x12);
+        bus.write_byte(0xFE01, 0x34);
+        bus.write_byte(0xFE9F, 0x56);
+
+        assert_eq!(bus.read_byte(0xFE00), 0x12);
+        assert_eq!(bus.read_byte(0xFE01), 0x34);
+        assert_eq!(bus.read_byte(0xFE9F), 0x56);
+
+        bus.write_byte(0xFEA0, 0x99);
+
+        assert_eq!(bus.read_byte(0xFEA0), 0xFF);
+        assert_eq!(bus.ppu().oam_bytes()[159], 0x56);
+    }
+    #[test]
+    fn oam_access_follows_ppu_modes() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        // Mode 2: OAM access blocked.
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 2);
+        assert!(!bus.ppu().cpu_can_access_oam());
+
+        bus.write_byte(0xFE00, 0x12);
+
+        assert_eq!(bus.read_byte(0xFE00), 0xFF);
+        assert_eq!(bus.ppu().oam_bytes()[0], 0x00);
+
+        // Mode 3: OAM access remains blocked.
+        bus.advance_cpu_cycles(80);
+
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 3);
+        assert!(!bus.ppu().cpu_can_access_oam());
+
+        bus.write_byte(0xFE00, 0x34);
+
+        assert_eq!(bus.read_byte(0xFE00), 0xFF);
+        assert_eq!(bus.ppu().oam_bytes()[0], 0x00);
+
+        // HBlank: OAM access allowed.
+        bus.advance_cpu_cycles(172);
+
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 0);
+        assert!(bus.ppu().cpu_can_access_oam());
+
+        bus.write_byte(0xFE00, 0x56);
+
+        assert_eq!(bus.read_byte(0xFE00), 0x56);
+
+        // VBlank: OAM access allowed.
+        bus.advance_cpu_cycles(456 * 144 - 252);
+
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 1);
+        assert!(bus.ppu().cpu_can_access_oam());
+
+        bus.write_byte(0xFE00, 0x78);
+
+        assert_eq!(bus.read_byte(0xFE00), 0x78);
+    }
+    #[test]
+    fn disabling_lcd_unlocks_video_memory_without_clearing_it() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        // Enter Mode 3.
+        bus.advance_cpu_cycles(80);
+
+        assert!(!bus.ppu().cpu_can_access_vram());
+        assert!(!bus.ppu().cpu_can_access_oam());
+
+        // Disable LCD.
+        bus.write_byte(0xFF40, 0x00);
+
+        assert!(bus.ppu().cpu_can_access_vram());
+        assert!(bus.ppu().cpu_can_access_oam());
+
+        bus.write_byte(0x8000, 0x42);
+        bus.write_byte(0xFE00, 0x56);
+
+        // Re-enable LCD.
+        bus.write_byte(0xFF40, 0x91);
+
+        assert!(bus.ppu().lcd_enabled());
+
+        assert_eq!(bus.ppu().vram_bank(0).unwrap()[0], 0x42);
+        assert_eq!(bus.ppu().oam_bytes()[0], 0x56);
+
+        // Disable LCD again.
+        bus.write_byte(0xFF40, 0x00);
+
+        assert_eq!(bus.read_byte(0x8000), 0x42);
+        assert_eq!(bus.read_byte(0xFE00), 0x56);
+    }
+    #[test]
+    fn vbk_remains_accessible_during_drawing() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.advance_cpu_cycles(80);
+
+        assert_eq!(bus.read_byte(0xFF41) & 0b11, 3);
+
+        bus.write_byte(0xFF4F, 0x01);
+
+        assert_eq!(bus.read_byte(0xFF4F), 0xFF);
+        assert_eq!(bus.ppu().selected_vram_bank(), 1);
+
+        bus.write_byte(0x8000, 0x42);
+
+        assert_eq!(bus.read_byte(0x8000), 0xFF);
+        assert_eq!(bus.ppu().vram_bank(1).unwrap()[0], 0x00);
     }
 }

@@ -259,5 +259,48 @@ fn main() -> Result<(), Box<dyn Error>> {
         emulator.bus().cartridge().selected_rom_bank()
     );
 
+    let video_ppu = emulator.bus().ppu();
+
+    let vram_bank_zero_used = video_ppu
+        .vram_bank(0)
+        .unwrap()
+        .iter()
+        .filter(|&&byte| byte != 0)
+        .count();
+
+    let vram_bank_one_used = video_ppu
+        .vram_bank(1)
+        .unwrap()
+        .iter()
+        .filter(|&&byte| byte != 0)
+        .count();
+
+    let oam_used = video_ppu
+        .oam_bytes()
+        .iter()
+        .filter(|&&byte| byte != 0)
+        .count();
+
+    println!();
+    println!("Final Video Memory Status");
+    println!("--------------------------------");
+
+    println!("Selected VRAM Bank:    {}", video_ppu.selected_vram_bank());
+
+    println!(
+        "VBK Register:          0x{:02X}",
+        emulator.bus().read_byte(0xFF4F)
+    );
+
+    println!("VRAM Bank 0 Nonzero:   {} / 8192", vram_bank_zero_used);
+
+    println!("VRAM Bank 1 Nonzero:   {} / 8192", vram_bank_one_used);
+
+    println!("OAM Nonzero Bytes:     {} / 160", oam_used);
+
+    println!("CPU VRAM Access:       {}", video_ppu.cpu_can_access_vram());
+
+    println!("CPU OAM Access:        {}", video_ppu.cpu_can_access_oam());
+
     Ok(())
 }
