@@ -750,3 +750,68 @@ fn executes_restart_subroutine() {
 
     assert_eq!(emulator.bus().read_word(0xCFFE), 0x0104);
 }
+#[test]
+fn executes_bcd_arithmetic_program() {
+    let program = [
+        0x3E, 0x45, // LD A, 0x45
+        0xC6, 0x38, // ADD A, 0x38
+        0x27, // DAA
+        0x47, // LD B, A
+        0xC6, 0x27, // ADD A, 0x27
+        0x27, // DAA
+        0xD6, 0x27, // SUB 0x27
+        0x27, // DAA
+    ];
+
+    let mut emulator = prepare_arithmetic16_emulator(&program);
+
+    let result = emulator.run(8);
+
+    assert_eq!(result.instructions, 8);
+    assert_eq!(result.cycles, 48);
+
+    assert!(matches!(
+        result.stop_reason,
+        zerogb::emulator::StopReason::InstructionLimit
+    ));
+
+    let cpu = emulator.cpu();
+
+    assert_eq!(cpu.registers.a, 0x83);
+    assert_eq!(cpu.registers.b, 0x83);
+    assert_eq!(cpu.registers.f(), 0x50);
+    assert_eq!(cpu.registers.pc, 0x010C);
+    assert_eq!(cpu.total_cycles(), 48);
+}
+#[test]
+fn executes_rotation_and_flag_program() {
+    let program = [
+        0x3E, 0x80, // LD A, 0x80
+        0x07, // RLCA
+        0x17, // RLA
+        0x0F, // RRCA
+        0x1F, // RRA
+        0x2F, // CPL
+        0x37, // SCF
+        0x3F, // CCF
+    ];
+
+    let mut emulator = prepare_arithmetic16_emulator(&program);
+
+    let result = emulator.run(8);
+
+    assert_eq!(result.instructions, 8);
+    assert_eq!(result.cycles, 36);
+
+    assert!(matches!(
+        result.stop_reason,
+        zerogb::emulator::StopReason::InstructionLimit
+    ));
+
+    let cpu = emulator.cpu();
+
+    assert_eq!(cpu.registers.a, 0x3F);
+    assert_eq!(cpu.registers.f(), 0x00);
+    assert_eq!(cpu.registers.pc, 0x0109);
+    assert_eq!(cpu.total_cycles(), 36);
+}

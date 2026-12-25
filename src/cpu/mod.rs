@@ -580,6 +580,58 @@ impl Cpu {
 
                 16
             }
+
+            // Accumulator rotations.
+            Instruction::RotateAccumulator(operation) => {
+                let value = self.registers.a;
+
+                let result = alu::rotate8(&mut self.registers, value, operation);
+
+                self.registers.a = result;
+
+                self.registers.set_flag(Flag::Zero, false);
+
+                4
+            }
+
+            // Decimal adjust accumulator.
+            Instruction::DecimalAdjustAccumulator => {
+                let value = self.registers.a;
+
+                self.registers.a = alu::decimal_adjust(&mut self.registers, value);
+
+                4
+            }
+
+            // Complement accumulator.
+            Instruction::ComplementAccumulator => {
+                self.registers.a = !self.registers.a;
+
+                self.registers.set_flag(Flag::Subtract, true);
+                self.registers.set_flag(Flag::HalfCarry, true);
+
+                4
+            }
+
+            // Set carry flag.
+            Instruction::SetCarryFlag => {
+                self.registers.set_flag(Flag::Subtract, false);
+                self.registers.set_flag(Flag::HalfCarry, false);
+                self.registers.set_flag(Flag::Carry, true);
+
+                4
+            }
+
+            // Complement carry flag.
+            Instruction::ComplementCarryFlag => {
+                let carry = self.registers.flag(Flag::Carry);
+
+                self.registers.set_flag(Flag::Subtract, false);
+                self.registers.set_flag(Flag::HalfCarry, false);
+                self.registers.set_flag(Flag::Carry, !carry);
+
+                4
+            }
         };
 
         self.total_cycles += u64::from(cycles);
@@ -2613,6 +2665,130 @@ mod tests {
 
             assert_eq!(cpu.registers.f(), 0xF0);
             assert_eq!(cpu.total_cycles(), 16);
+        }
+    }
+    #[test]
+    fn executes_all_accumulator_rotations() {
+        let cases = [
+            // Opcode, A, initial F, expected A, expected F.
+            (0x07, 0x80, 0xE0, 0x01, 0x10),
+            (0x0F, 0x01, 0xE0, 0x80, 0x10),
+            (0x17, 0x80, 0xF0, 0x01, 0x10),
+            (0x1F, 0x01, 0xF0, 0x80, 0x10),
+            (0x07, 0x00, 0xE0, 0x00, 0x00),
+            (0x0F, 0x00, 0xE0, 0x00, 0x00),
+            (0x17, 0x00, 0xE0, 0x00, 0x00),
+            (0x1F, 0x00, 0xE0, 0x00, 0x00),
+        ];
+
+        for (opcode, value, flags, expected, expected_flags) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[opcode]);
+
+            cpu.registers.a = value;
+            cpu.registers.set_f(flags);
+
+            cpu.registers.set_bc(0x1234);
+            cpu.registers.set_de(0x5678);
+            cpu.registers.set_hl(0x9ABC);
+            cpu.registers.sp = 0xD000;
+
+            assert_eq!(cpu.step(&mut bus).unwrap(), 4);
+
+            assert_eq!(cpu.registers.a, expected);
+            assert_eq!(cpu.registers.f(), expected_flags);
+
+            assert_eq!(cpu.registers.bc(), 0x1234);
+            assert_eq!(cpu.registers.de(), 0x5678);
+            assert_eq!(cpu.registers.hl(), 0x9ABC);
+            assert_eq!(cpu.registers.sp, 0xD000);
+
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 4);
+        }
+    }
+    #[test]
+    fn executes_decimal_adjust_accumulator() {
+        let cases = [
+            (0x3C, 0x00, 0x42, 0x00),
+            (0xA0, 0x00, 0x00, 0x90),
+            (0x0F, 0x60, 0x09, 0x40),
+            (0xFF, 0x70, 0x99, 0x50),
+        ];
+
+        for (value, flags, expected, expected_flags) in cases {
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[0x27]);
+
+            cpu.registers.a = value;
+            cpu.registers.set_f(flags);
+
+            assert_eq!(cpu.step(&mut bus).unwrap(), 4);
+
+            assert_eq!(cpu.registers.a, expected);
+            assert_eq!(cpu.registers.f(), expected_flags);
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 4);
+        }
+    }
+    #[test]
+    fn executes_complement_accumulator() {
+        for combination in 0..16u8 {
+            let flags = combination << 4;
+
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[0x2F]);
+
+            cpu.registers.a = 0xA5;
+            cpu.registers.set_f(flags);
+
+            assert_eq!(cpu.step(&mut bus).unwrap(), 4);
+
+            assert_eq!(cpu.registers.a, 0x5A);
+
+            assert_eq!(cpu.registers.f(), (flags & 0x90) | 0x60);
+
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 4);
+        }
+    }
+    #[test]
+    fn executes_set_carry_flag() {
+        for combination in 0..16u8 {
+            let flags = combination << 4;
+
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[0x37]);
+
+            cpu.registers.a = 0xA5;
+            cpu.registers.set_f(flags);
+
+            assert_eq!(cpu.step(&mut bus).unwrap(), 4);
+
+            assert_eq!(cpu.registers.a, 0xA5);
+
+            assert_eq!(cpu.registers.f(), (flags & 0x80) | 0x10);
+
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 4);
+        }
+    }
+    #[test]
+    fn executes_complement_carry_flag() {
+        for combination in 0..16u8 {
+            let flags = combination << 4;
+
+            let (mut cpu, mut bus) = prepare_arithmetic16_test(&[0x3F]);
+
+            cpu.registers.a = 0xA5;
+            cpu.registers.set_f(flags);
+
+            let expected_carry = if flags & 0x10 == 0 { 0x10 } else { 0x00 };
+
+            assert_eq!(cpu.step(&mut bus).unwrap(), 4);
+
+            assert_eq!(cpu.registers.a, 0xA5);
+
+            assert_eq!(cpu.registers.f(), (flags & 0x80) | expected_carry);
+
+            assert_eq!(cpu.registers.pc, 0xC001);
+            assert_eq!(cpu.total_cycles(), 4);
         }
     }
 }

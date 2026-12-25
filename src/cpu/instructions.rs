@@ -134,7 +134,7 @@ pub enum Instruction {
     Return(Option<Condition>),
 
     Restart(u16),
-    
+
     RotateAccumulator(Rotate8),
     DecimalAdjustAccumulator,
     ComplementAccumulator,
@@ -413,6 +413,21 @@ impl Instruction {
                 Some(Self::Restart(address))
             }
 
+            // Accumulator rotations.
+            0x07 => Some(Self::RotateAccumulator(Rotate8::LeftCircular)),
+
+            0x0F => Some(Self::RotateAccumulator(Rotate8::RightCircular)),
+
+            0x17 => Some(Self::RotateAccumulator(Rotate8::LeftThroughCarry)),
+
+            0x1F => Some(Self::RotateAccumulator(Rotate8::RightThroughCarry)),
+
+            // Miscellaneous arithmetic and flag operations.
+            0x27 => Some(Self::DecimalAdjustAccumulator),
+            0x2F => Some(Self::ComplementAccumulator),
+            0x37 => Some(Self::SetCarryFlag),
+            0x3F => Some(Self::ComplementCarryFlag),
+
             // Unsupported primary opcodes.
             _ => None,
         }
@@ -477,12 +492,12 @@ mod tests {
         assert_eq!(Instruction::decode(0xC3), Some(Instruction::JumpAbsolute));
     }
     #[test]
-    fn supports_exactly_two_hundred_thirty_one_primary_opcodes() {
+    fn supports_exactly_two_hundred_thirty_nine_primary_opcodes() {
         let count = (0..=u8::MAX)
             .filter(|&opcode| Instruction::decode(opcode).is_some())
             .count();
 
-        assert_eq!(count, 231);
+        assert_eq!(count, 239);
     }
     #[test]
     fn decodes_register_to_register_loads() {
@@ -1023,6 +1038,38 @@ mod tests {
                 Instruction::decode(opcode),
                 Some(Instruction::Restart(address))
             );
+        }
+    }
+    #[test]
+    fn decodes_all_accumulator_rotations() {
+        use super::Rotate8;
+
+        let cases = [
+            (0x07, Rotate8::LeftCircular),
+            (0x0F, Rotate8::RightCircular),
+            (0x17, Rotate8::LeftThroughCarry),
+            (0x1F, Rotate8::RightThroughCarry),
+        ];
+
+        for (opcode, operation) in cases {
+            assert_eq!(
+                Instruction::decode(opcode),
+                Some(Instruction::RotateAccumulator(operation))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_miscellaneous_arithmetic_instructions() {
+        let cases = [
+            (0x27, Instruction::DecimalAdjustAccumulator),
+            (0x2F, Instruction::ComplementAccumulator),
+            (0x37, Instruction::SetCarryFlag),
+            (0x3F, Instruction::ComplementCarryFlag),
+        ];
+
+        for (opcode, instruction) in cases {
+            assert_eq!(Instruction::decode(opcode), Some(instruction));
         }
     }
 }

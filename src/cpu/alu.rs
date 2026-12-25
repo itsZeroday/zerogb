@@ -1,5 +1,6 @@
 //! SM83 arithmetic and logical operations.
 
+use super::instructions::Rotate8;
 use super::registers::{Flag, Registers};
 
 /// Increments an 8-bit value and updates CPU flags.
@@ -112,6 +113,85 @@ pub(super) fn add_sp_offset(registers: &mut Registers, sp: u16, offset: u8) -> u
     let carry = (sp & 0x00FF) + unsigned_offset > 0x00FF;
 
     registers.set_flags(false, false, half_carry, carry);
+
+    result
+}
+
+/// Rotates an 8-bit value and updates the CPU flags.
+///
+/// Zero is determined by the result. Accumulator-specific
+/// instructions clear zero separately.
+pub(super) fn rotate8(registers: &mut Registers, value: u8, operation: Rotate8) -> u8 {
+    let carry_in = u8::from(registers.flag(Flag::Carry));
+
+    let (result, carry_out) = match operation {
+        Rotate8::LeftCircular => {
+            let carry = value & 0x80 != 0;
+
+            (value.rotate_left(1), carry)
+        }
+
+        Rotate8::RightCircular => {
+            let carry = value & 0x01 != 0;
+
+            (value.rotate_right(1), carry)
+        }
+
+        Rotate8::LeftThroughCarry => {
+            let carry = value & 0x80 != 0;
+
+            let result = (value << 1) | carry_in;
+
+            (result, carry)
+        }
+
+        Rotate8::RightThroughCarry => {
+            let carry = value & 0x01 != 0;
+
+            let result = (value >> 1) | (carry_in << 7);
+
+            (result, carry)
+        }
+    };
+
+    registers.set_flags(result == 0, false, false, carry_out);
+
+    result
+}
+
+/// Adjusts an arithmetic result for packed BCD representation.
+pub(super) fn decimal_adjust(registers: &mut Registers, value: u8) -> u8 {
+    let subtract = registers.flag(Flag::Subtract);
+    let half_carry = registers.flag(Flag::HalfCarry);
+
+    let mut carry = registers.flag(Flag::Carry);
+    let mut adjustment = 0u8;
+
+    let result = if subtract {
+        if half_carry {
+            adjustment |= 0x06;
+        }
+
+        if carry {
+            adjustment |= 0x60;
+        }
+
+        value.wrapping_sub(adjustment)
+    } else {
+        if half_carry || (value & 0x0F) > 0x09 {
+            adjustment |= 0x06;
+        }
+
+        if carry || value > 0x99 {
+            adjustment |= 0x60;
+
+            carry = true;
+        }
+
+        value.wrapping_add(adjustment)
+    };
+
+    registers.set_flags(result == 0, subtract, false, carry);
 
     result
 }
@@ -751,6 +831,202 @@ mod tests {
                     expected_flags,
                     "Incorrect flags: SP={sp:#06X}, offset={offset:#04X}"
                 );
+            }
+        }
+    }
+    #[test]
+    fn rotations_are_correct_for_every_input() {
+        use super::Rotate8;
+
+        let cases = [
+            (Rotate8::LeftCircular, true, true),
+            (Rotate8::RightCircular, false, true),
+            (Rotate8::LeftThroughCarry, true, false),
+            (Rotate8::RightThroughCarry, false, false),
+        ];
+
+        let mut registers = Registers::new();
+
+        for (operation, left, circular) in cases {
+            for value in 0..=u8::MAX {
+                for carry_in in [false, true] {
+                    registers.set_flags(true, true, true, carry_in);
+
+                    let wide = u16::from(value);
+
+                    let expected_carry = if left { wide >= 128 } else { wide % 2 != 0 };
+
+                    let incoming = if circular { expected_carry } else { carry_in };
+
+                    let expected_result = if left {
+                        ((wide * 2 + u16::from(incoming)) % 256) as u8
+                    } else {
+                        (wide / 2 + if incoming { 128 } else { 0 }) as u8
+                    };
+
+                    let result = rotate8(&mut registers, value, operation);
+
+                    assert_eq!(result, expected_result);
+
+                    assert_eq!(registers.flag(Flag::Zero), expected_result == 0);
+
+                    assert!(!registers.flag(Flag::Subtract));
+                    assert!(!registers.flag(Flag::HalfCarry));
+
+                    assert_eq!(registers.flag(Flag::Carry), expected_carry);
+                }
+            }
+        }
+    }
+    #[test]
+    fn decimal_adjusts_addition() {
+        let mut registers = Registers::new();
+
+        // Decimal 45 + 38 = 83.
+        let result = add8(&mut registers, 0x45, 0x38, false);
+
+        assert_eq!(result, 0x7D);
+
+        let adjusted = decimal_adjust(&mut registers, result);
+
+        assert_eq!(adjusted, 0x83);
+        assert_eq!(registers.f(), 0x00);
+
+        // Decimal 99 + 1 = 100.
+        let result = add8(&mut registers, 0x99, 0x01, false);
+
+        let adjusted = decimal_adjust(&mut registers, result);
+
+        assert_eq!(adjusted, 0x00);
+        assert_eq!(registers.f(), 0x90);
+    }
+
+    #[test]
+    fn decimal_adjusts_subtraction() {
+        let mut registers = Registers::new();
+
+        // Decimal 42 - 27 = 15.
+        let result = subtract8(&mut registers, 0x42, 0x27, false);
+
+        let adjusted = decimal_adjust(&mut registers, result);
+
+        assert_eq!(adjusted, 0x15);
+        assert_eq!(registers.f(), 0x40);
+
+        // Decimal 10 - 27 = -17, represented as 83 with borrow.
+        let result = subtract8(&mut registers, 0x10, 0x27, false);
+
+        let adjusted = decimal_adjust(&mut registers, result);
+
+        assert_eq!(adjusted, 0x83);
+        assert_eq!(registers.f(), 0x50);
+    }
+    #[test]
+    fn decimal_adjust_is_correct_for_every_flag_input() {
+        let mut registers = Registers::new();
+
+        for value in 0..=u8::MAX {
+            for combination in 0..16u8 {
+                let flags = combination << 4;
+
+                registers.set_f(flags);
+
+                let subtract = flags & 0x40 != 0;
+                let half = flags & 0x20 != 0;
+                let carry_in = flags & 0x10 != 0;
+
+                let mut expected = i32::from(value);
+                let mut carry_out = carry_in;
+
+                if subtract {
+                    if carry_in {
+                        expected -= 96;
+                    }
+
+                    if half {
+                        expected -= 6;
+                    }
+                } else {
+                    if carry_in || expected > 153 {
+                        expected += 96;
+                        carry_out = true;
+                    }
+
+                    if half || expected % 16 > 9 {
+                        expected += 6;
+                    }
+                }
+
+                let expected_result = expected.rem_euclid(256) as u8;
+
+                let expected_flags = (u8::from(expected_result == 0) << 7)
+                    | (u8::from(subtract) << 6)
+                    | (u8::from(carry_out) << 4);
+
+                let result = decimal_adjust(&mut registers, value);
+
+                assert_eq!(result, expected_result, "A={value:#04X}, F={flags:#04X}");
+
+                assert_eq!(
+                    registers.f(),
+                    expected_flags,
+                    "A={value:#04X}, F={flags:#04X}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn decimal_adjust_is_correct_for_all_bcd_arithmetic() {
+        let mut registers = Registers::new();
+
+        let pack_bcd = |value: i16| -> u8 { (((value / 10) as u8) << 4) | ((value % 10) as u8) };
+
+        for lhs in 0..100i16 {
+            for rhs in 0..100i16 {
+                for carry in [false, true] {
+                    let carry_value = i16::from(u8::from(carry));
+
+                    let packed_lhs = pack_bcd(lhs);
+                    let packed_rhs = pack_bcd(rhs);
+
+                    // Test BCD addition, including ADC.
+                    registers.set_flags(false, false, false, carry);
+
+                    let raw = add8(&mut registers, packed_lhs, packed_rhs, true);
+
+                    let actual = decimal_adjust(&mut registers, raw);
+
+                    let sum = lhs + rhs + carry_value;
+
+                    assert_eq!(actual, pack_bcd(sum % 100));
+
+                    assert_eq!(registers.flag(Flag::Carry), sum >= 100);
+
+                    assert_eq!(registers.flag(Flag::Zero), sum % 100 == 0);
+
+                    assert!(!registers.flag(Flag::Subtract));
+                    assert!(!registers.flag(Flag::HalfCarry));
+
+                    // Test BCD subtraction, including SBC.
+                    registers.set_flags(false, false, false, carry);
+
+                    let raw = subtract8(&mut registers, packed_lhs, packed_rhs, true);
+
+                    let actual = decimal_adjust(&mut registers, raw);
+
+                    let difference = lhs - rhs - carry_value;
+
+                    let expected = difference.rem_euclid(100);
+
+                    assert_eq!(actual, pack_bcd(expected));
+
+                    assert_eq!(registers.flag(Flag::Carry), difference < 0);
+
+                    assert_eq!(registers.flag(Flag::Zero), expected == 0);
+
+                    assert!(registers.flag(Flag::Subtract));
+                    assert!(!registers.flag(Flag::HalfCarry));
+                }
             }
         }
     }
