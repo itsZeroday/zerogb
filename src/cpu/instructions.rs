@@ -65,6 +65,14 @@ pub enum Condition {
     Carry,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotate8 {
+    LeftCircular,
+    RightCircular,
+    LeftThroughCarry,
+    RightThroughCarry,
+}
+
 /// A decoded SM83 instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
@@ -126,6 +134,12 @@ pub enum Instruction {
     Return(Option<Condition>),
 
     Restart(u16),
+    
+    RotateAccumulator(Rotate8),
+    DecimalAdjustAccumulator,
+    ComplementAccumulator,
+    SetCarryFlag,
+    ComplementCarryFlag,
 }
 
 impl Instruction {
