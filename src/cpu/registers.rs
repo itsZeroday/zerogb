@@ -22,6 +22,21 @@ pub enum Register8 {
     L,
 }
 
+impl Register8 {
+    /// Converts an SM83 register encoding into a register.
+    pub fn from_encoding(encoding: u8) -> Option<Self> {
+        match encoding {
+            0b000 => Some(Self::B),
+            0b001 => Some(Self::C),
+            0b010 => Some(Self::D),
+            0b011 => Some(Self::E),
+            0b100 => Some(Self::H),
+            0b101 => Some(Self::L),
+            0b111 => Some(Self::A),
+            _ => None,
+        }
+    }
+}
 /// Identifies a 16-bit immediate-load destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Register16 {
@@ -586,5 +601,33 @@ mod tests {
         assert_eq!(registers.de(), 0x5678);
         assert_eq!(registers.hl(), 0x9ABC);
         assert_eq!(registers.sp, 0xDEF0);
+    }
+    #[test]
+    fn decodes_register_encodings() {
+        let cases = [
+            (0, Register8::B),
+            (1, Register8::C),
+            (2, Register8::D),
+            (3, Register8::E),
+            (4, Register8::H),
+            (5, Register8::L),
+            (7, Register8::A),
+        ];
+
+        for (encoding, register) in cases {
+            assert_eq!(Register8::from_encoding(encoding), Some(register));
+        }
+    }
+
+    #[test]
+    fn rejects_indirect_memory_encoding() {
+        assert_eq!(Register8::from_encoding(6), None);
+    }
+
+    #[test]
+    fn rejects_out_of_range_register_encodings() {
+        for encoding in 8u8..=u8::MAX {
+            assert_eq!(Register8::from_encoding(encoding), None);
+        }
     }
 }

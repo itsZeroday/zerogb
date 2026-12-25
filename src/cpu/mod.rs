@@ -111,6 +111,17 @@ impl Cpu {
                 12
             }
 
+            Instruction::Load8 {
+                destination,
+                source,
+            } => {
+                let value = self.registers.read8(source);
+
+                self.registers.write8(destination, value);
+
+                4
+            }
+
             Instruction::JumpAbsolute => {
                 let destination = self.fetch_word(bus);
 
@@ -553,5 +564,116 @@ mod tests {
 
         assert_eq!(cpu.registers.pc, 0x016E);
         assert_eq!(cpu.total_cycles(), 20);
+    }
+    #[test]
+    fn executes_register_to_register_load() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.b = 0x42;
+        cpu.registers.a = 0x11;
+
+        // LD A, B
+        bus.write_byte(0xC000, 0x78);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(cpu.registers.a, 0x42);
+        assert_eq!(cpu.registers.b, 0x42);
+        assert_eq!(cpu.registers.pc, 0xC001);
+        assert_eq!(cpu.total_cycles(), 4);
+    }
+
+    #[test]
+    fn executes_all_register_load_combinations() {
+        let registers = [
+            (0, Register8::B),
+            (1, Register8::C),
+            (2, Register8::D),
+            (3, Register8::E),
+            (4, Register8::H),
+            (5, Register8::L),
+            (7, Register8::A),
+        ];
+
+        for (destination_bits, destination) in registers {
+            for (source_bits, source) in registers {
+                let mut bus = create_test_bus();
+                let mut cpu = Cpu::new();
+
+                cpu.registers.pc = 0xC000;
+                cpu.registers.set_f(0xB0);
+                cpu.registers.sp = 0xFFFE;
+
+                // Give every register a distinct value.
+                for (encoding, register) in registers {
+                    cpu.registers.write8(register, 0x10 + encoding);
+                }
+
+                let expected = cpu.registers.read8(source);
+
+                let opcode = 0x40 | (destination_bits << 3) | source_bits;
+
+                bus.write_byte(0xC000, opcode);
+
+                assert_eq!(cpu.step(&mut bus), Ok(4));
+
+                // Verify every register, not just the destination.
+                for (encoding, register) in registers {
+                    let expected_value = if register == destination {
+                        expected
+                    } else {
+                        0x10 + encoding
+                    };
+
+                    assert_eq!(cpu.registers.read8(register), expected_value);
+                }
+
+                assert_eq!(cpu.registers.f(), 0xB0);
+                assert_eq!(cpu.registers.sp, 0xFFFE);
+                assert_eq!(cpu.registers.pc, 0xC001);
+                assert_eq!(cpu.total_cycles(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn register_load_preserves_flags() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.b = 0x00;
+
+        bus.write_byte(0xC000, 0x78);
+
+        // Test every possible combination of the four flags.
+        for flags in 0u8..16 {
+            cpu.registers.set_f(flags << 4);
+            cpu.registers.pc = 0xC000;
+
+            assert_eq!(cpu.step(&mut bus), Ok(4));
+
+            assert_eq!(cpu.registers.f(), flags << 4);
+            assert_eq!(cpu.registers.a, 0x00);
+        }
+    }
+
+    #[test]
+    fn executes_register_self_load() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0x42;
+
+        // LD A, A
+        bus.write_byte(0xC000, 0x7F);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+
+        assert_eq!(cpu.registers.a, 0x42);
+        assert_eq!(cpu.registers.pc, 0xC001);
     }
 }
