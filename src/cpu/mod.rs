@@ -1,15 +1,21 @@
 //! SM83 processor implementation.
 
+pub mod error;
+pub mod instructions;
 pub mod registers;
 
 use crate::bus::Bus;
 use crate::model::Model;
+
+use error::CpuError;
+use instructions::Instruction;
 use registers::Registers;
 
 /// The Game Boy's SM83 processor.
 #[derive(Debug, Default)]
 pub struct Cpu {
     pub registers: Registers,
+    total_cycles: u64,
 }
 
 impl Cpu {
@@ -64,13 +70,66 @@ impl Cpu {
 
         u16::from_le_bytes([low, high])
     }
+
+    /// Returns the number of T-cycles consumed by executed instructions.
+    pub fn total_cycles(&self) -> u64 {
+        self.total_cycles
+    }
+
+    /// Fetches, decodes, and executes one instruction.
+    ///
+    /// Returns the number of T-cycles consumed.
+    pub fn step(&mut self, bus: &mut Bus) -> Result<u32, CpuError> {
+        let address = self.registers.pc;
+        let opcode = self.fetch_byte(bus);
+
+        let instruction = match Instruction::decode(opcode) {
+            Some(instruction) => instruction,
+            None => {
+                self.registers.pc = address;
+
+                return Err(CpuError::UnsupportedOpcode { opcode, address });
+            }
+        };
+
+        let cycles = match instruction {
+            Instruction::Nop => 4,
+
+            Instruction::Load8Immediate(register) => {
+                let value = self.fetch_byte(bus);
+
+                self.registers.write8(register, value);
+
+                8
+            }
+
+            Instruction::Load16Immediate(register) => {
+                let value = self.fetch_word(bus);
+
+                self.registers.write16(register, value);
+
+                12
+            }
+
+            Instruction::JumpAbsolute => {
+                let destination = self.fetch_word(bus);
+
+                self.registers.pc = destination;
+
+                16
+            }
+        };
+
+        self.total_cycles += u64::from(cycles);
+
+        Ok(cycles)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use registers::Flag;
-
+    use registers::{Flag, Register8, Register16};
     #[test]
     fn creates_cpu() {
         let cpu = Cpu::new();
@@ -261,5 +320,238 @@ mod tests {
         assert_eq!(cpu.registers.hl(), 0x000D);
         assert_eq!(cpu.registers.sp, 0xFFFE);
         assert_eq!(cpu.registers.pc, 0x0104);
+    }
+    #[test]
+    fn initializes_cycle_counter_to_zero() {
+        let cpu = Cpu::new();
+
+        assert_eq!(cpu.total_cycles(), 0);
+    }
+
+    #[test]
+    fn post_boot_cycle_counter_starts_at_zero() {
+        let cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        assert_eq!(cpu.total_cycles(), 0);
+    }
+
+    #[test]
+    fn executes_nop() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert_eq!(cpu.registers.pc, 0x0101);
+    }
+
+    #[test]
+    fn nop_preserves_registers_and_flags() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        cpu.step(&mut bus).unwrap();
+
+        assert_eq!(cpu.registers.af(), 0x1180);
+        assert_eq!(cpu.registers.bc(), 0x0000);
+        assert_eq!(cpu.registers.de(), 0xFF56);
+        assert_eq!(cpu.registers.hl(), 0x000D);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+    }
+
+    #[test]
+    fn accumulates_instruction_cycles() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC000;
+
+        bus.write_byte(0xC000, 0x00);
+        bus.write_byte(0xC001, 0x00);
+        bus.write_byte(0xC002, 0x00);
+
+        for _ in 0..3 {
+            assert_eq!(cpu.step(&mut bus), Ok(4));
+        }
+
+        assert_eq!(cpu.total_cycles(), 12);
+        assert_eq!(cpu.registers.pc, 0xC003);
+    }
+
+    #[test]
+    fn reports_unsupported_opcode() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        bus.write_byte(0xC000, 0xFF);
+        cpu.registers.pc = 0xC000;
+
+        assert_eq!(
+            cpu.step(&mut bus),
+            Err(CpuError::UnsupportedOpcode {
+                opcode: 0xFF,
+                address: 0xC000,
+            })
+        );
+    }
+
+    #[test]
+    fn unsupported_opcode_preserves_program_counter() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        bus.write_byte(0xC000, 0xFF);
+        cpu.registers.pc = 0xC000;
+
+        assert!(cpu.step(&mut bus).is_err());
+        assert_eq!(cpu.registers.pc, 0xC000);
+    }
+
+    #[test]
+    fn unsupported_opcode_does_not_consume_cycles() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        bus.write_byte(0xC000, 0x00);
+        bus.write_byte(0xC001, 0xFF);
+
+        cpu.registers.pc = 0xC000;
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert!(cpu.step(&mut bus).is_err());
+
+        assert_eq!(cpu.total_cycles(), 4);
+        assert_eq!(cpu.registers.pc, 0xC001);
+    }
+    #[test]
+    fn executes_all_8_bit_immediate_loads() {
+        let cases = [
+            (0x06, Register8::B),
+            (0x0E, Register8::C),
+            (0x16, Register8::D),
+            (0x1E, Register8::E),
+            (0x26, Register8::H),
+            (0x2E, Register8::L),
+            (0x3E, Register8::A),
+        ];
+
+        for (opcode, register) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+
+            bus.write_byte(0xC000, opcode);
+            bus.write_byte(0xC001, 0x42);
+
+            assert_eq!(cpu.step(&mut bus), Ok(8));
+            assert_eq!(cpu.registers.read8(register), 0x42);
+            assert_eq!(cpu.registers.pc, 0xC002);
+            assert_eq!(cpu.total_cycles(), 8);
+        }
+    }
+
+    #[test]
+    fn executes_all_16_bit_immediate_loads() {
+        let cases = [
+            (0x01, Register16::BC),
+            (0x11, Register16::DE),
+            (0x21, Register16::HL),
+            (0x31, Register16::SP),
+        ];
+
+        for (opcode, register) in cases {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.pc = 0xC000;
+
+            bus.write_byte(0xC000, opcode);
+            bus.write_byte(0xC001, 0x34);
+            bus.write_byte(0xC002, 0x12);
+
+            assert_eq!(cpu.step(&mut bus), Ok(12));
+            assert_eq!(cpu.registers.read16(register), 0x1234);
+            assert_eq!(cpu.registers.pc, 0xC003);
+            assert_eq!(cpu.total_cycles(), 12);
+        }
+    }
+
+    #[test]
+    fn immediate_loads_preserve_flags() {
+        let opcodes = [
+            0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E, 0x3E, 0x01, 0x11, 0x21, 0x31,
+        ];
+
+        for opcode in opcodes {
+            let mut bus = create_test_bus();
+            let mut cpu = Cpu::new();
+
+            cpu.registers.set_f(0xF0);
+            cpu.registers.pc = 0xC000;
+
+            bus.write_byte(0xC000, opcode);
+            bus.write_byte(0xC001, 0x00);
+            bus.write_byte(0xC002, 0x00);
+
+            cpu.step(&mut bus).unwrap();
+
+            assert_eq!(cpu.registers.f(), 0xF0);
+        }
+    }
+
+    #[test]
+    fn executes_absolute_jump() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0x0101;
+
+        assert_eq!(cpu.step(&mut bus), Ok(16));
+        assert_eq!(cpu.registers.pc, 0x016E);
+        assert_eq!(cpu.total_cycles(), 16);
+    }
+
+    #[test]
+    fn absolute_jump_preserves_other_registers() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        cpu.registers.pc = 0x0101;
+
+        cpu.step(&mut bus).unwrap();
+
+        assert_eq!(cpu.registers.af(), 0x1180);
+        assert_eq!(cpu.registers.bc(), 0x0000);
+        assert_eq!(cpu.registers.de(), 0xFF56);
+        assert_eq!(cpu.registers.hl(), 0x000D);
+        assert_eq!(cpu.registers.sp, 0xFFFE);
+        assert_eq!(cpu.registers.pc, 0x016E);
+    }
+
+    #[test]
+    fn executes_backward_jump() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::new();
+
+        cpu.registers.pc = 0xC010;
+
+        bus.write_byte(0xC010, 0xC3);
+        bus.write_byte(0xC011, 0x00);
+        bus.write_byte(0xC012, 0xC0);
+
+        assert_eq!(cpu.step(&mut bus), Ok(16));
+        assert_eq!(cpu.registers.pc, 0xC000);
+    }
+
+    #[test]
+    fn executes_cartridge_entry_sequence() {
+        let mut bus = create_test_bus();
+        let mut cpu = Cpu::post_boot(Model::Cgb, 0x26);
+
+        assert_eq!(cpu.step(&mut bus), Ok(4));
+        assert_eq!(cpu.step(&mut bus), Ok(16));
+
+        assert_eq!(cpu.registers.pc, 0x016E);
+        assert_eq!(cpu.total_cycles(), 20);
     }
 }

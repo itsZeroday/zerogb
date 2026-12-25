@@ -1,5 +1,6 @@
 //! SM83 processor registers.
 
+/// Individual status flags in the SM83 flags register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Flag {
@@ -9,6 +10,28 @@ pub enum Flag {
     Carry = 0x10,
 }
 
+/// Identifies an 8-bit general-purpose CPU register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Register8 {
+    A,
+    B,
+    C,
+    D,
+    E,
+    H,
+    L,
+}
+
+/// Identifies a 16-bit immediate-load destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Register16 {
+    BC,
+    DE,
+    HL,
+    SP,
+}
+
+/// The programmer-visible registers of the SM83 CPU.
 #[derive(Debug, Default)]
 pub struct Registers {
     pub a: u8,
@@ -114,6 +137,51 @@ impl Registers {
 
         self.h = high;
         self.l = low;
+    }
+    /// Reads the specified 8-bit register.
+    pub fn read8(&self, register: Register8) -> u8 {
+        match register {
+            Register8::A => self.a,
+            Register8::B => self.b,
+            Register8::C => self.c,
+            Register8::D => self.d,
+            Register8::E => self.e,
+            Register8::H => self.h,
+            Register8::L => self.l,
+        }
+    }
+
+    /// Writes the specified 8-bit register.
+    pub fn write8(&mut self, register: Register8, value: u8) {
+        match register {
+            Register8::A => self.a = value,
+            Register8::B => self.b = value,
+            Register8::C => self.c = value,
+            Register8::D => self.d = value,
+            Register8::E => self.e = value,
+            Register8::H => self.h = value,
+            Register8::L => self.l = value,
+        }
+    }
+
+    /// Reads the specified 16-bit register.
+    pub fn read16(&self, register: Register16) -> u16 {
+        match register {
+            Register16::BC => self.bc(),
+            Register16::DE => self.de(),
+            Register16::HL => self.hl(),
+            Register16::SP => self.sp,
+        }
+    }
+
+    /// Writes the specified 16-bit register.
+    pub fn write16(&mut self, register: Register16, value: u16) {
+        match register {
+            Register16::BC => self.set_bc(value),
+            Register16::DE => self.set_de(value),
+            Register16::HL => self.set_hl(value),
+            Register16::SP => self.sp = value,
+        }
     }
 }
 #[cfg(test)]
@@ -447,5 +515,76 @@ mod tests {
                 assert_eq!(registers.f() & 0x0F, 0);
             }
         }
+    }
+    #[test]
+    fn reads_all_8_bit_registers() {
+        let mut registers = Registers::new();
+
+        registers.a = 1;
+        registers.b = 2;
+        registers.c = 3;
+        registers.d = 4;
+        registers.e = 5;
+        registers.h = 6;
+        registers.l = 7;
+
+        assert_eq!(registers.read8(Register8::A), 1);
+        assert_eq!(registers.read8(Register8::B), 2);
+        assert_eq!(registers.read8(Register8::C), 3);
+        assert_eq!(registers.read8(Register8::D), 4);
+        assert_eq!(registers.read8(Register8::E), 5);
+        assert_eq!(registers.read8(Register8::H), 6);
+        assert_eq!(registers.read8(Register8::L), 7);
+    }
+
+    #[test]
+    fn writes_all_8_bit_registers() {
+        let mut registers = Registers::new();
+
+        registers.write8(Register8::A, 1);
+        registers.write8(Register8::B, 2);
+        registers.write8(Register8::C, 3);
+        registers.write8(Register8::D, 4);
+        registers.write8(Register8::E, 5);
+        registers.write8(Register8::H, 6);
+        registers.write8(Register8::L, 7);
+
+        assert_eq!(registers.a, 1);
+        assert_eq!(registers.b, 2);
+        assert_eq!(registers.c, 3);
+        assert_eq!(registers.d, 4);
+        assert_eq!(registers.e, 5);
+        assert_eq!(registers.h, 6);
+        assert_eq!(registers.l, 7);
+    }
+
+    #[test]
+    fn reads_all_16_bit_registers() {
+        let mut registers = Registers::new();
+
+        registers.set_bc(0x1234);
+        registers.set_de(0x5678);
+        registers.set_hl(0x9ABC);
+        registers.sp = 0xDEF0;
+
+        assert_eq!(registers.read16(Register16::BC), 0x1234);
+        assert_eq!(registers.read16(Register16::DE), 0x5678);
+        assert_eq!(registers.read16(Register16::HL), 0x9ABC);
+        assert_eq!(registers.read16(Register16::SP), 0xDEF0);
+    }
+
+    #[test]
+    fn writes_all_16_bit_registers() {
+        let mut registers = Registers::new();
+
+        registers.write16(Register16::BC, 0x1234);
+        registers.write16(Register16::DE, 0x5678);
+        registers.write16(Register16::HL, 0x9ABC);
+        registers.write16(Register16::SP, 0xDEF0);
+
+        assert_eq!(registers.bc(), 0x1234);
+        assert_eq!(registers.de(), 0x5678);
+        assert_eq!(registers.hl(), 0x9ABC);
+        assert_eq!(registers.sp, 0xDEF0);
     }
 }

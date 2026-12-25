@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let model = Model::Cgb;
     let mut cpu = Cpu::post_boot(model, header.header_checksum);
-    let bus = Bus::new(cartridge);
+    let mut bus = Bus::new(cartridge);
 
     println!("\nCartridge Entry Point");
     println!("--------------------------------");
@@ -97,19 +97,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("Subtract (N):   {}", cpu.registers.flag(Flag::Subtract));
     println!("Half Carry (H): {}", cpu.registers.flag(Flag::HalfCarry));
     println!("Carry (C):      {}", cpu.registers.flag(Flag::Carry));
-    println!("\nInstruction Fetch Diagnostic");
+    println!("\nInstruction Execution Diagnostic");
     println!("--------------------------------");
 
-    for _ in 0..4 {
+    for _ in 0..2 {
         let address = cpu.registers.pc;
-        let value = cpu.fetch_byte(&bus);
+        let opcode = bus.read_byte(address);
 
-        println!(
-            "{:#06X}: {:#04X} -> PC: {:#06X}",
-            address, value, cpu.registers.pc
-        );
+        match cpu.step(&mut bus) {
+            Ok(cycles) => {
+                println!("{:#06X}: Opcode {:#04X} executed", address, opcode);
+
+                println!("  Cycles: {}", cycles);
+                println!("  Next PC: {:#06X}", cpu.registers.pc);
+            }
+
+            Err(error) => {
+                println!("Execution stopped: {}", error);
+                break;
+            }
+        }
     }
 
-    println!("Final PC: {:#06X}", cpu.registers.pc);
+    println!("Final PC:     {:#06X}", cpu.registers.pc);
+    println!("Total Cycles: {}", cpu.total_cycles());
+
     Ok(())
 }
