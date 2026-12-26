@@ -1,10 +1,19 @@
 //! Game Boy Pixel Processing Unit.
 
+mod framebuffer;
+mod palette;
 mod registers;
+mod renderer;
 mod timing;
 mod video_memory;
 
+use framebuffer::Framebuffer;
+use palette::ColorPalettes;
 use registers::LcdRegisters;
+use renderer::{
+    BackgroundRegisters,
+    render_background_scanline,
+};
 use timing::{PpuTiming, TimingEvent};
 use video_memory::VideoMemory;
 
@@ -16,13 +25,28 @@ pub use timing::{
 /// Native LCD display dimensions.
 pub const SCREEN_WIDTH: usize = 160;
 pub const SCREEN_HEIGHT: usize = 144;
+pub const FRAMEBUFFER_SIZE: usize =
+    SCREEN_WIDTH * SCREEN_HEIGHT;
 
-/// Hardware events generated during PPU advancement.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct PpuEvents {
-    pub vblank_entries: u32,
-    pub completed_frames: u32,
-    pub stat_interrupts: u32,
+/// Coordinates LCD registers, timing, interrupts,
+/// and graphical rendering.
+#[derive(Debug)]
+pub struct Ppu {
+    registers: LcdRegisters,
+    timing: PpuTiming,
+
+    stat_irq_line: bool,
+
+    vblank_count: u64,
+    completed_frames: u64,
+    stat_interrupt_count: u64,
+
+    video_memory: VideoMemory,
+    color_palettes: ColorPalettes,
+
+    framebuffer: Framebuffer,
+
+    cgb_mode: bool,
 }
 
 /// Coordinates LCD registers, timing, interrupts,
@@ -38,15 +62,27 @@ pub struct Ppu {
     completed_frames: u64,
     stat_interrupt_count: u64,
     video_memory: VideoMemory,
+    color_palettes: ColorPalettes,
 }
 
 impl Ppu {
-    /// Creates simplified post-boot PPU state.
+    /// Creates simplified post-boot DMG rendering state.
     pub fn post_boot() -> Self {
+        Self::post_boot_with_mode(false)
+    }
+
+    /// Creates post-boot PPU state for the selected rendering mode.
+    pub(crate) fn post_boot_with_mode(cgb_mode: bool) -> Self {
         Self {
             registers: LcdRegisters::post_boot(),
             timing: PpuTiming::new(),
+
             video_memory: VideoMemory::new(),
+            color_palettes: ColorPalettes::new(),
+
+            framebuffer: Framebuffer::new(),
+
+            cgb_mode,
 
             stat_irq_line: false,
 
@@ -54,6 +90,19 @@ impl Ppu {
             completed_frames: 0,
             stat_interrupt_count: 0,
         }
+    }
+    /// Reads a CGB palette register through the CPU interface.
+    pub(crate) fn read_color_palette(&self, address: u16) -> u8 {
+        self.color_palettes
+            .read_register(address, self.cpu_can_access_vram())
+    }
+
+    /// Writes a CGB palette register through the CPU interface.
+    pub(crate) fn write_color_palette(&mut self, address: u16, value: u8) {
+        let access_allowed = self.cpu_can_access_vram();
+
+        self.color_palettes
+            .write_register(address, value, access_allowed);
     }
 
     /// Returns the LCD control register.

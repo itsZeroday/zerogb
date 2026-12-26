@@ -71,7 +71,7 @@ impl Bus {
             cgb_features_enabled,
             cgb_hardware: matches!(model, Model::Cgb),
 
-            ppu: Ppu::post_boot(),
+            ppu: Ppu::post_boot_with_mode(cgb_features_enabled),
             timer: Timer::new(model),
 
             #[cfg(test)]
@@ -133,6 +133,7 @@ impl Bus {
 
         self.speed_switch_armed = value & KEY1_PREPARE_MASK != 0;
     }
+
 
     /// Applies hardware side effects of entering STOP.
     ///
@@ -255,6 +256,8 @@ impl Bus {
 
             // CGB VRAM bank selection.
             VBK_ADDRESS => self.read_vbk(),
+            // CGB color palette registers.
+            0xFF68..=0xFF6B => self.read_cgb_palette(address),
 
             // High RAM.
             0xFF80..=0xFFFE => self.hram[(address - 0xFF80) as usize],
@@ -334,6 +337,9 @@ impl Bus {
             // CGB VRAM bank selection.
             VBK_ADDRESS => self.write_vbk(value),
 
+            // CGB color palette registers.
+            0xFF68..=0xFF6B => self.write_cgb_palette(address, value),
+
             // High RAM.
             0xFF80..=0xFFFE => {
                 self.hram[(address - 0xFF80) as usize] = value;
@@ -407,6 +413,21 @@ impl Bus {
     fn write_vbk(&mut self, value: u8) {
         if self.cgb_features_enabled {
             self.ppu.select_vram_bank(value);
+        }
+    }
+    /// Reads a CGB color palette register.
+    fn read_cgb_palette(&self, address: u16) -> u8 {
+        if !self.cgb_features_enabled {
+            return 0xFF;
+        }
+
+        self.ppu.read_color_palette(address)
+    }
+
+    /// Writes a CGB color palette register.
+    fn write_cgb_palette(&mut self, address: u16, value: u8) {
+        if self.cgb_features_enabled {
+            self.ppu.write_color_palette(address, value);
         }
     }
 }
@@ -1601,5 +1622,65 @@ mod tests {
 
         assert_eq!(bus.read_byte(0x8000), 0xFF);
         assert_eq!(bus.ppu().vram_bank(1).unwrap()[0], 0x00);
+    }
+    #[test]
+    fn routes_cgb_palette_registers() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0x00);
+
+        bus.write_byte(0xFF68, 0x80);
+        bus.write_byte(0xFF69, 0x1F);
+        bus.write_byte(0xFF69, 0x00);
+
+        assert_eq!(bus.read_byte(0xFF68), 0xC2);
+
+        bus.write_byte(0xFF68, 0x00);
+
+        assert_eq!(bus.read_byte(0xFF69), 0x1F);
+
+        bus.write_byte(0xFF68, 0x01);
+
+        assert_eq!(bus.read_byte(0xFF69), 0x00);
+    }
+    #[test]
+    fn cgb_palette_data_is_blocked_during_mode_three() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        // Store palette data during Mode 2.
+        bus.write_byte(0xFF68, 0x00);
+        bus.write_byte(0xFF69, 0x42);
+
+        assert_eq!(bus.read_byte(0xFF69), 0x42);
+
+        // Enter Mode 3.
+        bus.advance_cpu_cycles(80);
+
+        assert_eq!(bus.read_byte(0xFF41) & 0x03, 3);
+        assert_eq!(bus.read_byte(0xFF69), 0xFF);
+
+        bus.write_byte(0xFF68, 0x80);
+        bus.write_byte(0xFF69, 0x99);
+
+        // Even the blocked write increments the index.
+        assert_eq!(bus.read_byte(0xFF68), 0xC1);
+
+        // Enter HBlank.
+        bus.advance_cpu_cycles(172);
+
+        bus.write_byte(0xFF68, 0x00);
+
+        // Original palette data remains intact.
+        assert_eq!(bus.read_byte(0xFF69), 0x42);
+    }
+    #[test]
+    fn dmg_cannot_access_cgb_palette_memory() {
+        let mut bus = create_speed_switch_test_bus(Model::Dmg, 0x00);
+
+        for address in 0xFF68..=0xFF6B {
+            bus.write_byte(address, 0x42);
+
+            assert_eq!(bus.read_byte(address), 0xFF);
+        }
     }
 }
