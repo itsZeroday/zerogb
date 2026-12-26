@@ -248,5 +248,12 @@ fn print_diagnostics(emulator: &Emulator) {
         "VRAM DMA Bytes:  {}",
         emulator.bus().vram_dma_transferred_blocks() * 16
     );
+
+    println!("WRAM Bank:       {}", emulator.bus().selected_wram_bank());
+
+    println!(
+        "SVBK Register:   0x{:02X}",
+        emulator.bus().read_byte(0xFF70)
+    );
     println!("================================");
 }

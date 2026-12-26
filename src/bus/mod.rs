@@ -1,8 +1,10 @@
 mod oam_dma;
 mod vram_dma;
+mod wram;
 
 use self::oam_dma::OamDma;
 use self::vram_dma::VramDma;
+use self::wram::WorkRam;
 use crate::cartridge::Cartridge;
 use crate::clock::{CpuSpeed, HardwareClock};
 use crate::joypad::{Buttons, Joypad};
@@ -11,7 +13,6 @@ use crate::ppu::Ppu;
 use crate::ppu::PpuMode;
 use crate::timer::Timer;
 
-const WRAM_SIZE: usize = 8 * 1024;
 const HRAM_SIZE: usize = 0x7F;
 
 const INTERRUPT_MASK: u8 = 0x1F;
@@ -31,6 +32,8 @@ const KEY1_UNUSED_MASK: u8 = 0x7E;
 const VBK_ADDRESS: u16 = 0xFF4F;
 const VBK_UNUSED_MASK: u8 = 0xFE;
 
+const SVBK_ADDRESS: u16 = 0xFF70;
+
 const OAM_DMA_ADDRESS: u16 = 0xFF46;
 const OAM_START_ADDRESS: u16 = 0xFE00;
 
@@ -42,7 +45,7 @@ const VRAM_DMA_BLOCK_DOTS: u32 = 32;
 pub struct Bus {
     cartridge: Cartridge,
 
-    wram: [u8; WRAM_SIZE],
+    wram: WorkRam,
     hram: [u8; HRAM_SIZE],
 
     interrupt_enable: u8,
@@ -79,7 +82,7 @@ impl Bus {
 
         Self {
             cartridge,
-            wram: [0; WRAM_SIZE],
+            wram: WorkRam::new(),
             hram: [0; HRAM_SIZE],
 
             interrupt_enable: 0,
@@ -288,10 +291,10 @@ impl Bus {
             0xA000..=0xBFFF => self.cartridge.read_byte(address),
 
             // Work RAM.
-            0xC000..=0xDFFF => self.wram[(address - 0xC000) as usize],
+            0xC000..=0xDFFF => self.wram.read(address),
 
-            // Echo RAM.
-            0xE000..=0xFDFF => self.wram[(address - 0xE000) as usize],
+            // Echo RAM mirrors the currently mapped work RAM.
+            0xE000..=0xFDFF => self.wram.read(address - 0x2000),
 
             // Object Attribute Memory.
             0xFE00..=0xFE9F => {
@@ -337,6 +340,9 @@ impl Bus {
             // CGB VRAM DMA registers.
             0xFF51..=0xFF55 if self.cgb_features_enabled => self.vram_dma.read_register(address),
 
+            // CGB work RAM bank selection.
+            SVBK_ADDRESS if self.cgb_features_enabled => self.wram.read_bank_register(),
+
             // Unimplemented memory regions.
             _ => 0xFF,
         }
@@ -368,12 +374,12 @@ impl Bus {
 
             // Work RAM.
             0xC000..=0xDFFF => {
-                self.wram[(address - 0xC000) as usize] = value;
+                self.wram.write(address, value);
             }
 
             // Echo RAM.
             0xE000..=0xFDFF => {
-                self.wram[(address - 0xE000) as usize] = value;
+                self.wram.write(address - 0x2000, value);
             }
 
             // Object Attribute Memory.
@@ -437,6 +443,11 @@ impl Bus {
             // CGB VRAM DMA registers.
             0xFF51..=0xFF55 if self.cgb_features_enabled => {
                 self.write_vram_dma(address, value);
+            }
+
+            // CGB work RAM bank selection.
+            SVBK_ADDRESS if self.cgb_features_enabled => {
+                self.wram.select_bank(value);
             }
 
             // Ignore writes to unimplemented memory.
@@ -662,6 +673,11 @@ impl Bus {
     /// Returns the number of transferred VRAM DMA blocks.
     pub fn vram_dma_transferred_blocks(&self) -> u64 {
         self.vram_dma.transferred_blocks()
+    }
+
+    /// Returns the currently selected physical WRAM bank.
+    pub fn selected_wram_bank(&self) -> u8 {
+        self.wram.selected_bank()
     }
 }
 #[cfg(test)]
@@ -2385,5 +2401,201 @@ mod tests {
 
         assert_eq!(cpu.registers.pc, 0xC002);
         assert_eq!(bus.read_byte(0x8000), 0x42);
+    }
+
+    #[test]
+    fn initializes_cgb_wram_bank_one() {
+        let bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        assert_eq!(bus.selected_wram_bank(), 1);
+        assert_eq!(bus.read_byte(0xFF70), 0xF9);
+
+        assert_eq!(bus.read_byte(0xC000), 0);
+        assert_eq!(bus.read_byte(0xD000), 0);
+    }
+    #[test]
+    fn preserves_all_seven_switchable_wram_banks() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        for bank in 1..=7u8 {
+            bus.write_byte(0xFF70, bank);
+
+            bus.write_byte(0xD000, bank);
+            bus.write_byte(0xDFFF, bank + 0x10);
+        }
+
+        for bank in 1..=7u8 {
+            bus.write_byte(0xFF70, bank);
+
+            assert_eq!(bus.selected_wram_bank(), bank);
+
+            assert_eq!(bus.read_byte(0xD000), bank);
+            assert_eq!(bus.read_byte(0xDFFF), bank + 0x10);
+        }
+    }
+
+    #[test]
+    fn preserves_fixed_wram_bank_zero() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xC000, 0x42);
+        bus.write_byte(0xCFFF, 0xAB);
+
+        for bank in 0..=7u8 {
+            bus.write_byte(0xFF70, bank);
+
+            bus.write_byte(0xD000, 0x99);
+            bus.write_byte(0xDFFF, 0x77);
+
+            assert_eq!(bus.read_byte(0xC000), 0x42);
+            assert_eq!(bus.read_byte(0xCFFF), 0xAB);
+        }
+    }
+    #[test]
+    fn svbk_zero_selects_bank_one_and_masks_unused_bits() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF70, 1);
+        bus.write_byte(0xD000, 0x42);
+
+        bus.write_byte(0xFF70, 0);
+
+        assert_eq!(bus.selected_wram_bank(), 1);
+        assert_eq!(bus.read_byte(0xFF70), 0xF8);
+        assert_eq!(bus.read_byte(0xD000), 0x42);
+
+        bus.write_byte(0xFF70, 0xFF);
+
+        assert_eq!(bus.selected_wram_bank(), 7);
+        assert_eq!(bus.read_byte(0xFF70), 0xFF);
+
+        bus.write_byte(0xFF70, 0x80);
+
+        assert_eq!(bus.selected_wram_bank(), 1);
+        assert_eq!(bus.read_byte(0xFF70), 0xF8);
+    }
+    #[test]
+    fn echo_ram_follows_selected_wram_bank() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF70, 2);
+
+        bus.write_byte(0xD000, 0x12);
+        bus.write_byte(0xFDFF, 0x34);
+
+        assert_eq!(bus.read_byte(0xF000), 0x12);
+        assert_eq!(bus.read_byte(0xDDFF), 0x34);
+
+        bus.write_byte(0xFF70, 3);
+
+        assert_eq!(bus.read_byte(0xF000), 0);
+        assert_eq!(bus.read_byte(0xDDFF), 0);
+
+        bus.write_byte(0xF000, 0xAB);
+
+        assert_eq!(bus.read_byte(0xD000), 0xAB);
+
+        bus.write_byte(0xFF70, 2);
+
+        assert_eq!(bus.read_byte(0xD000), 0x12);
+        assert_eq!(bus.read_byte(0xFDFF), 0x34);
+    }
+
+    #[test]
+    fn wram_banking_is_unavailable_outside_native_cgb_mode() {
+        let cases = [(Model::Dmg, 0x00), (Model::Dmg, 0x80), (Model::Cgb, 0x00)];
+
+        for (model, cgb_flag) in cases {
+            let mut bus = create_speed_switch_test_bus(model, cgb_flag);
+
+            bus.write_byte(0xD000, 0x42);
+
+            for bank in 0..=7u8 {
+                bus.write_byte(0xFF70, bank);
+
+                assert_eq!(bus.selected_wram_bank(), 1);
+                assert_eq!(bus.read_byte(0xFF70), 0xFF);
+                assert_eq!(bus.read_byte(0xD000), 0x42);
+            }
+        }
+    }
+
+    #[test]
+    fn oam_dma_reads_selected_wram_bank() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0);
+
+        bus.write_byte(0xFF70, 2);
+
+        for offset in 0..160u16 {
+            bus.write_byte(0xD000 + offset, 0x22);
+        }
+
+        bus.write_byte(0xFF70, 3);
+
+        for offset in 0..160u16 {
+            bus.write_byte(0xD000 + offset, 0x33);
+        }
+
+        // Transfer from physical WRAM bank three.
+        bus.write_byte(0xFF46, 0xD0);
+        bus.advance_cpu_cycles(640);
+
+        assert!(bus.ppu().oam_bytes().iter().all(|&byte| byte == 0x33));
+
+        // Transfer from physical WRAM bank two.
+        bus.write_byte(0xFF70, 2);
+        bus.write_byte(0xFF46, 0xD0);
+        bus.advance_cpu_cycles(640);
+
+        assert!(bus.ppu().oam_bytes().iter().all(|&byte| byte == 0x22));
+    }
+
+    #[test]
+    fn vram_dma_reads_selected_wram_bank() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0);
+
+        bus.write_byte(0xFF70, 2);
+        bus.write_byte(0xD000, 0x22);
+
+        bus.write_byte(0xFF70, 5);
+        bus.write_byte(0xD000, 0x55);
+
+        configure_vram_dma(&mut bus, 0xD000, 0x8000, 0);
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.read_byte(0x8000), 0x55);
+
+        bus.write_byte(0xFF70, 2);
+
+        configure_vram_dma(&mut bus, 0xD000, 0x8010, 0);
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.read_byte(0x8000), 0x55);
+        assert_eq!(bus.read_byte(0x8010), 0x22);
+    }
+
+    #[test]
+    fn flat_test_memory_bypasses_wram_banking() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.enable_flat_test_memory();
+
+        bus.write_byte(0xD000, 0x42);
+        bus.write_byte(0xFF70, 0x07);
+
+        assert_eq!(bus.read_byte(0xFF70), 0x07);
+        assert_eq!(bus.read_byte(0xD000), 0x42);
+
+        // The actual hardware register remains unchanged.
+        assert_eq!(bus.selected_wram_bank(), 1);
+
+        // Echo RAM is independent in flat memory mode.
+        assert_eq!(bus.read_byte(0xF000), 0);
     }
 }
