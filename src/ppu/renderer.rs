@@ -16,8 +16,53 @@ const ATTRIBUTE_PALETTE: u8 = 0x07;
 const ATTRIBUTE_VRAM_BANK: u8 = 0x08;
 const ATTRIBUTE_FLIP_X: u8 = 0x20;
 const ATTRIBUTE_FLIP_Y: u8 = 0x40;
+const ATTRIBUTE_BG_PRIORITY: u8 = 0x80;
 
 const LCDC_WINDOW_TILE_MAP: u8 = 0x40;
+const LCDC_OBJECT_ENABLE: u8 = 0x02;
+const LCDC_OBJECT_SIZE: u8 = 0x04;
+
+const OBJECT_DMG_PALETTE: u8 = 0x10;
+const OBJECT_BEHIND_BG: u8 = 0x80;
+
+const MAX_OBJECTS_PER_SCANLINE: usize = 10;
+
+/// LCD register values required for object rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ObjectRegisters {
+    pub(super) lcdc: u8,
+    pub(super) obp0: u8,
+    pub(super) obp1: u8,
+    pub(super) cgb_mode: bool,
+}
+
+/// Returns whether a nontransparent object pixel is
+/// hidden behind the background or window.
+fn object_hidden_by_background(
+    registers: ObjectRegisters,
+    attributes: u8,
+    background_index: u8,
+    background_priority: bool,
+) -> bool {
+    // Background color zero never hides an object.
+    if background_index == 0 {
+        return false;
+    }
+
+    let object_behind_bg = attributes & OBJECT_BEHIND_BG != 0;
+
+    if registers.cgb_mode {
+        // In CGB mode, LCDC bit zero controls
+        // overall background/object priority.
+        if registers.lcdc & LCDC_BG_ENABLE == 0 {
+            return false;
+        }
+
+        background_priority || object_behind_bg
+    } else {
+        object_behind_bg
+    }
+}
 
 /// Describes the window's position and internal
 /// row for the current scanline.
@@ -38,6 +83,24 @@ pub(super) struct BackgroundRegisters {
     pub(super) cgb_mode: bool,
 
     pub(super) window: Option<WindowLine>,
+}
+
+/// Contains a rendered background/window scanline and
+/// the metadata required for object priority.
+pub(super) struct BackgroundLine {
+    pub(super) pixels: [u32; SCREEN_WIDTH],
+    color_indices: [u8; SCREEN_WIDTH],
+    priority: [bool; SCREEN_WIDTH],
+}
+
+impl BackgroundLine {
+    fn new() -> Self {
+        Self {
+            pixels: [0xFFFFFF; SCREEN_WIDTH],
+            color_indices: [0; SCREEN_WIDTH],
+            priority: [false; SCREEN_WIDTH],
+        }
+    }
 }
 
 /// Decodes one pixel from the two bytes of a tile row.
@@ -66,23 +129,23 @@ fn tile_data_offset(tile_index: u8, unsigned: bool) -> usize {
 ///
 /// This function does not modify VRAM or PPU timing.
 /// Window visibility is determined by the PPU coordinator.
-pub(super) fn render_background_scanline(
+pub(super) fn render_background_layer(
     vram_bank_zero: &[u8],
     vram_bank_one: &[u8],
     palettes: &ColorPalettes,
     registers: BackgroundRegisters,
     scanline: u8,
-) -> [u32; SCREEN_WIDTH] {
-    let mut pixels = [0xFFFFFF; SCREEN_WIDTH];
+) -> BackgroundLine {
+    let mut line = BackgroundLine::new();
 
     if registers.lcdc & LCDC_LCD_ENABLE == 0 || usize::from(scanline) >= SCREEN_HEIGHT {
-        return pixels;
+        return line;
     }
 
     // DMG bit zero disables both background and window.
     // Native CGB mode uses it for priority instead.
     if !registers.cgb_mode && registers.lcdc & LCDC_BG_ENABLE == 0 {
-        return pixels;
+        return line;
     }
 
     let background_map = if registers.lcdc & LCDC_BG_TILE_MAP != 0 {
@@ -101,7 +164,7 @@ pub(super) fn render_background_scanline(
 
     let background_y = registers.scroll_y.wrapping_add(scanline);
 
-    for (screen_x, pixel) in pixels.iter_mut().enumerate() {
+    for (screen_x, pixel) in line.pixels.iter_mut().enumerate() {
         // Determine whether this pixel comes from
         // the background or the window.
         let (map_base, layer_x, layer_y) = match registers.window {
@@ -163,6 +226,10 @@ pub(super) fn render_background_scanline(
 
         let color_index = decode_tile_pixel(low, high, source_x);
 
+        line.color_indices[screen_x] = color_index;
+
+        line.priority[screen_x] = registers.cgb_mode && attributes & ATTRIBUTE_BG_PRIORITY != 0;
+
         *pixel = if registers.cgb_mode {
             let palette_index = attributes & ATTRIBUTE_PALETTE;
 
@@ -172,7 +239,172 @@ pub(super) fn render_background_scanline(
         };
     }
 
-    pixels
+    line
+}
+
+/// Composites visible objects onto a background/window scanline.
+pub(super) fn render_objects_scanline(
+    vram_bank_zero: &[u8],
+    vram_bank_one: &[u8],
+    oam: &[u8],
+    palettes: &ColorPalettes,
+    registers: ObjectRegisters,
+    scanline: u8,
+    line: &mut BackgroundLine,
+) {
+    if registers.lcdc & LCDC_LCD_ENABLE == 0
+        || registers.lcdc & LCDC_OBJECT_ENABLE == 0
+        || usize::from(scanline) >= SCREEN_HEIGHT
+    {
+        return;
+    }
+
+    let object_height: i16 = if registers.lcdc & LCDC_OBJECT_SIZE != 0 {
+        16
+    } else {
+        8
+    };
+
+    let screen_y = i16::from(scanline);
+
+    // Select the first ten objects intersecting this
+    // scanline, in OAM order.
+    //
+    // Each entry stores its OAM index and raw X coordinate.
+    let mut selected = [(0usize, 0u8); MAX_OBJECTS_PER_SCANLINE];
+    let mut count = 0;
+
+    for (index, object) in oam.as_chunks::<4>().0.iter().take(40).enumerate() {
+        let object_y = i16::from(object[0]) - 16;
+
+        if screen_y < object_y || screen_y >= object_y + object_height {
+            continue;
+        }
+
+        selected[count] = (index, object[1]);
+        count += 1;
+
+        if count == MAX_OBJECTS_PER_SCANLINE {
+            break;
+        }
+    }
+
+    // DMG priority uses the smallest X coordinate.
+    // Equal X coordinates retain OAM index priority.
+    //
+    // Native CGB mode uses OAM index priority by default.
+    if !registers.cgb_mode {
+        selected[..count].sort_unstable_by_key(|&(index, x)| (x, index));
+    }
+
+    // Records pixels claimed by higher-priority objects.
+    let mut object_claimed = [false; SCREEN_WIDTH];
+
+    for &(index, raw_x) in &selected[..count] {
+        let offset = index * 4;
+
+        let object_y = i16::from(oam[offset]) - 16;
+        let object_x = i16::from(raw_x) - 8;
+
+        let raw_tile_index = oam[offset + 2];
+        let attributes = oam[offset + 3];
+
+        // Resolve the source row within the object.
+        let mut source_y = screen_y - object_y;
+
+        if attributes & ATTRIBUTE_FLIP_Y != 0 {
+            source_y = object_height - 1 - source_y;
+        }
+
+        // 8x16 objects use two consecutive tiles.
+        // Their first tile must have an even index.
+        let tile_index = if object_height == 16 {
+            raw_tile_index & 0xFE
+        } else {
+            raw_tile_index
+        };
+
+        // Object tiles always use unsigned tile addressing.
+        let tile_offset = usize::from(tile_index) * TILE_SIZE;
+
+        let row_offset = tile_offset + source_y as usize * 2;
+
+        let tile_bank = if registers.cgb_mode && attributes & ATTRIBUTE_VRAM_BANK != 0 {
+            vram_bank_one
+        } else {
+            vram_bank_zero
+        };
+
+        let low = tile_bank[row_offset];
+        let high = tile_bank[row_offset + 1];
+
+        for column in 0..8u8 {
+            let screen_x = object_x + i16::from(column);
+
+            // Clip objects extending beyond the display.
+            if !(0..SCREEN_WIDTH as i16).contains(&screen_x) {
+                continue;
+            }
+
+            let screen_x = screen_x as usize;
+
+            if object_claimed[screen_x] {
+                continue;
+            }
+
+            let source_x = if attributes & ATTRIBUTE_FLIP_X != 0 {
+                7 - column
+            } else {
+                column
+            };
+
+            let color_index = decode_tile_pixel(low, high, source_x);
+
+            // Object color zero is transparent.
+            if color_index == 0 {
+                continue;
+            }
+
+            // The highest-priority nontransparent object
+            // wins, even when subsequently hidden by BG.
+            object_claimed[screen_x] = true;
+
+            if object_hidden_by_background(
+                registers,
+                attributes,
+                line.color_indices[screen_x],
+                line.priority[screen_x],
+            ) {
+                continue;
+            }
+
+            line.pixels[screen_x] = if registers.cgb_mode {
+                let palette = attributes & ATTRIBUTE_PALETTE;
+
+                palettes.object_color(palette, color_index)
+            } else {
+                let palette = if attributes & OBJECT_DMG_PALETTE != 0 {
+                    registers.obp1
+                } else {
+                    registers.obp0
+                };
+
+                dmg_color(palette, color_index)
+            };
+        }
+    }
+}
+
+/// Provides the original RGB-only interface for existing tests.
+#[cfg(test)]
+fn render_background_scanline(
+    vram_bank_zero: &[u8],
+    vram_bank_one: &[u8],
+    palettes: &ColorPalettes,
+    registers: BackgroundRegisters,
+    scanline: u8,
+) -> [u32; SCREEN_WIDTH] {
+    render_background_layer(vram_bank_zero, vram_bank_one, palettes, registers, scanline).pixels
 }
 #[cfg(test)]
 mod tests {
@@ -186,6 +418,15 @@ mod tests {
             bg_palette: 0xE4,
             cgb_mode,
             window: None,
+        }
+    }
+
+    fn create_object_registers(cgb_mode: bool) -> ObjectRegisters {
+        ObjectRegisters {
+            lcdc: 0x93,
+            obp0: 0xE4,
+            obp1: 0xFC,
+            cgb_mode,
         }
     }
     #[test]
@@ -474,5 +715,239 @@ mod tests {
         assert_eq!(pixels[7], 0xFFFFFF);
         assert_eq!(pixels[8], 0xFF0000);
         assert_eq!(pixels[9], 0xFFFFFF);
+    }
+
+    #[test]
+    fn renders_dmg_object_with_transparency() {
+        let mut bank_zero = [0; 8192];
+        let bank_one = [0; 8192];
+        let palettes = ColorPalettes::new();
+
+        let mut line = BackgroundLine::new();
+        let mut oam = [0; 160];
+
+        // Object positioned at screen coordinates (10, 0).
+        oam[..4].copy_from_slice(&[16, 18, 1, 0]);
+
+        bank_zero[16] = 0b1000_0000;
+
+        render_objects_scanline(
+            &bank_zero,
+            &bank_one,
+            &oam,
+            &palettes,
+            create_object_registers(false),
+            0,
+            &mut line,
+        );
+
+        assert_eq!(line.pixels[9], 0xFFFFFF);
+        assert_eq!(line.pixels[10], 0xAAAAAA);
+        assert_eq!(line.pixels[11], 0xFFFFFF);
+    }
+    #[test]
+    fn clips_horizontally_flipped_object() {
+        let mut bank_zero = [0; 8192];
+        let bank_one = [0; 8192];
+        let palettes = ColorPalettes::new();
+
+        let mut line = BackgroundLine::new();
+        let mut oam = [0; 160];
+
+        // Object starts four pixels left of the display.
+        oam[..4].copy_from_slice(&[16, 4, 1, 0x20]);
+
+        bank_zero[16] = 0b1000_0000;
+
+        render_objects_scanline(
+            &bank_zero,
+            &bank_one,
+            &oam,
+            &palettes,
+            create_object_registers(false),
+            0,
+            &mut line,
+        );
+
+        assert_eq!(line.pixels[2], 0xFFFFFF);
+        assert_eq!(line.pixels[3], 0xAAAAAA);
+        assert_eq!(line.pixels[4], 0xFFFFFF);
+    }
+    #[test]
+    fn renders_vertically_flipped_double_height_object() {
+        let mut bank_zero = [0; 8192];
+        let bank_one = [0; 8192];
+        let palettes = ColorPalettes::new();
+
+        let mut line = BackgroundLine::new();
+        let mut oam = [0; 160];
+
+        let mut registers = create_object_registers(false);
+        registers.lcdc |= LCDC_OBJECT_SIZE;
+
+        // Odd tile index must resolve to the pair 2 and 3.
+        oam[..4].copy_from_slice(&[16, 8, 3, 0x40]);
+
+        // Last row of tile 3.
+        bank_zero[3 * 16 + 14] = 0xFF;
+
+        render_objects_scanline(
+            &bank_zero, &bank_one, &oam, &palettes, registers, 0, &mut line,
+        );
+
+        assert_eq!(line.pixels[0], 0xAAAAAA);
+        assert_eq!(line.pixels[7], 0xAAAAAA);
+        assert_eq!(line.pixels[8], 0xFFFFFF);
+    }
+    #[test]
+    fn limits_objects_to_ten_per_scanline() {
+        let mut bank_zero = [0; 8192];
+        let bank_one = [0; 8192];
+        let palettes = ColorPalettes::new();
+
+        let mut line = BackgroundLine::new();
+        let mut oam = [0; 160];
+
+        bank_zero[16] = 0xFF;
+
+        // Ten horizontally hidden objects still consume
+        // the scanline's object selection slots.
+        for index in 0..10 {
+            let offset = index * 4;
+
+            oam[offset..offset + 4].copy_from_slice(&[16, 0, 1, 0]);
+        }
+
+        // The eleventh object would be visible.
+        oam[40..44].copy_from_slice(&[16, 8, 1, 0]);
+
+        render_objects_scanline(
+            &bank_zero,
+            &bank_one,
+            &oam,
+            &palettes,
+            create_object_registers(false),
+            0,
+            &mut line,
+        );
+
+        assert!(line.pixels.iter().all(|&pixel| pixel == 0xFFFFFF));
+    }
+    #[test]
+    fn dmg_object_priority_uses_x_coordinate() {
+        let mut bank_zero = [0; 8192];
+        let bank_one = [0; 8192];
+        let palettes = ColorPalettes::new();
+
+        let mut line = BackgroundLine::new();
+        let mut oam = [0; 160];
+
+        // First object: color 1.
+        bank_zero[16] = 0xFF;
+
+        // Second object: color 2.
+        bank_zero[33] = 0xFF;
+
+        oam[..4].copy_from_slice(&[16, 12, 1, 0]);
+        oam[4..8].copy_from_slice(&[16, 8, 2, 0]);
+
+        render_objects_scanline(
+            &bank_zero,
+            &bank_one,
+            &oam,
+            &palettes,
+            create_object_registers(false),
+            0,
+            &mut line,
+        );
+
+        // The object farther left wins the overlap.
+        assert_eq!(line.pixels[4], 0x555555);
+    }
+
+    #[test]
+    fn renders_cgb_object_palette_and_vram_bank() {
+        let bank_zero = [0; 8192];
+        let mut bank_one = [0; 8192];
+        let mut palettes = ColorPalettes::new();
+
+        let mut line = BackgroundLine::new();
+        let mut oam = [0; 160];
+
+        // Palette 2, color 1, set to red.
+        palettes.write_register(0xFF6A, 0x92, true);
+        palettes.write_register(0xFF6B, 0x1F, true);
+        palettes.write_register(0xFF6B, 0x00, true);
+
+        bank_one[16] = 0x80;
+
+        // VRAM bank 1 and object palette 2.
+        oam[..4].copy_from_slice(&[16, 8, 1, 0x0A]);
+
+        render_objects_scanline(
+            &bank_zero,
+            &bank_one,
+            &oam,
+            &palettes,
+            create_object_registers(true),
+            0,
+            &mut line,
+        );
+
+        assert_eq!(line.pixels[0], 0xFF0000);
+        assert_eq!(line.pixels[1], 0xFFFFFF);
+    }
+
+    #[test]
+    fn hidden_object_still_wins_object_priority() {
+        let mut bank_zero = [0; 8192];
+        let bank_one = [0; 8192];
+        let palettes = ColorPalettes::new();
+
+        let mut line = BackgroundLine::new();
+        let mut oam = [0; 160];
+
+        line.color_indices[0] = 1;
+        line.pixels[0] = 0xAAAAAA;
+
+        bank_zero[16] = 0xFF;
+        bank_zero[33] = 0xFF;
+
+        // The first object is behind the background.
+        oam[..4].copy_from_slice(&[16, 8, 1, 0x80]);
+
+        // The second object occupies the same position.
+        oam[4..8].copy_from_slice(&[16, 8, 2, 0]);
+
+        render_objects_scanline(
+            &bank_zero,
+            &bank_one,
+            &oam,
+            &palettes,
+            create_object_registers(false),
+            0,
+            &mut line,
+        );
+
+        // Background remains visible over both objects.
+        assert_eq!(line.pixels[0], 0xAAAAAA);
+    }
+
+    #[test]
+    fn respects_cgb_background_priority_control() {
+        let mut registers = create_object_registers(true);
+
+        assert!(!object_hidden_by_background(registers, 0x80, 0, true));
+
+        assert!(object_hidden_by_background(registers, 0, 1, true));
+
+        assert!(object_hidden_by_background(registers, 0x80, 1, false));
+
+        assert!(!object_hidden_by_background(registers, 0, 1, false));
+
+        // Disable CGB master background priority.
+        registers.lcdc &= !LCDC_BG_ENABLE;
+
+        assert!(!object_hidden_by_background(registers, 0x80, 1, true));
     }
 }

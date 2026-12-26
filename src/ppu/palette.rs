@@ -141,6 +141,11 @@ impl ColorPalettes {
     pub(super) fn background_color(&self, palette: u8, color_index: u8) -> u32 {
         self.background.color(palette, color_index)
     }
+
+    /// Resolves an object color for the renderer.
+    pub(super) fn object_color(&self, palette: u8, color_index: u8) -> u32 {
+        self.objects.color(palette, color_index)
+    }
 }
 #[cfg(test)]
 mod tests {

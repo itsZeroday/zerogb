@@ -10,7 +10,10 @@ mod video_memory;
 use framebuffer::Framebuffer;
 use palette::ColorPalettes;
 use registers::LcdRegisters;
-use renderer::{BackgroundRegisters, WindowLine, render_background_scanline};
+use renderer::{
+    BackgroundRegisters, ObjectRegisters, WindowLine, render_background_layer,
+    render_objects_scanline,
+};
 use timing::{PpuTiming, TimingEvent};
 use video_memory::VideoMemory;
 
@@ -488,7 +491,7 @@ impl Ppu {
             .vram_bank(1)
             .expect("VRAM bank one must exist");
 
-        let pixels = render_background_scanline(
+        let mut line = render_background_layer(
             bank_zero,
             bank_one,
             &self.color_palettes,
@@ -496,7 +499,24 @@ impl Ppu {
             scanline,
         );
 
-        self.framebuffer.write_scanline(scanline, &pixels);
+        let object_registers = ObjectRegisters {
+            lcdc: self.lcdc(),
+            obp0: self.read_register(0xFF48),
+            obp1: self.read_register(0xFF49),
+            cgb_mode: self.cgb_mode,
+        };
+
+        render_objects_scanline(
+            bank_zero,
+            bank_one,
+            self.video_memory.oam_bytes(),
+            &self.color_palettes,
+            object_registers,
+            scanline,
+            &mut line,
+        );
+
+        self.framebuffer.write_scanline(scanline, &line.pixels);
 
         // Advance the internal row only when the
         // window has contributed visible pixels.
@@ -1243,5 +1263,36 @@ mod tests {
         assert_eq!(ppu.mode(), PpuMode::VBlank);
         assert!(!ppu.window_y_triggered);
         assert_eq!(ppu.window_line, 0);
+    }
+
+    #[test]
+    fn publishes_framebuffer_with_rendered_object() {
+        let mut ppu = Ppu::post_boot_with_mode(false);
+
+        // Disable the LCD to configure VRAM and OAM.
+        ppu.write_register(0xFF40, 0);
+
+        ppu.write_register(0xFF47, 0xE4);
+        ppu.write_register(0xFF48, 0xE4);
+
+        // Configure object tile 1.
+        ppu.write_vram(0x8010, 0x80);
+        ppu.write_vram(0x8011, 0x00);
+
+        // Configure an object at screen position (0, 0).
+        ppu.write_oam(0xFE00, 16);
+        ppu.write_oam(0xFE01, 8);
+        ppu.write_oam(0xFE02, 1);
+        ppu.write_oam(0xFE03, 0);
+
+        // Enable LCD, background, and objects.
+        ppu.write_register(0xFF40, 0x93);
+
+        let visible_dots = DOTS_PER_SCANLINE * u32::from(VISIBLE_SCANLINES);
+
+        ppu.advance(visible_dots);
+
+        assert_eq!(ppu.framebuffer()[0], 0xAAAAAA);
+        assert_eq!(ppu.framebuffer()[1], 0xFFFFFF);
     }
 }
