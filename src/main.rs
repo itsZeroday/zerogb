@@ -7,20 +7,25 @@ use zerogb::cpu::registers::Flag;
 use zerogb::emulator::{Emulator, StopReason};
 use zerogb::model::Model;
 
+#[cfg(feature = "desktop")]
+mod frontend;
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 || args.len() > 3 {
-        eprintln!("Usage: zerogb <rom_path> [instruction_limit]");
+        eprintln!("Usage: zerogb <rom_path> [instruction_limit | --gui]");
 
         std::process::exit(1);
     }
 
     let rom_path = &args[1];
 
+    let graphical = args.get(2).is_some_and(|value| value == "--gui");
+
     let instruction_limit: u64 = match args.get(2) {
-        Some(value) => value.parse()?,
-        None => 100,
+        Some(value) if !graphical => value.parse()?,
+        _ => 100,
     };
 
     let rom_data = fs::read(rom_path)?;
@@ -56,6 +61,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+    if graphical {
+        #[cfg(feature = "desktop")]
+        {
+            return frontend::run(&mut emulator);
+        }
+
+        #[cfg(not(feature = "desktop"))]
+        {
+            return Err("Graphical support is not enabled. \
+                Build with --features desktop."
+                .into());
+        }
+    }
 
     println!("\nCartridge Entry Point");
     println!("--------------------------------");
