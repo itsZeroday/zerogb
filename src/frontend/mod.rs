@@ -12,6 +12,8 @@ use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
 use pacing::FramePacer;
 
+use zerogb::joypad::{Button, Buttons};
+
 /// Runs the emulator inside a native desktop window.
 pub fn run(emulator: &mut Emulator) -> Result<(), Box<dyn Error>> {
     let mut window = Window::new(
@@ -40,6 +42,11 @@ pub fn run(emulator: &mut Emulator) -> Result<(), Box<dyn Error>> {
 
         pacer.add_elapsed(elapsed);
 
+        // Update the emulated joypad before executing CPU steps.
+        let buttons = read_keyboard(&mut window);
+
+        emulator.set_buttons(buttons);
+
         while pacer.has_work() {
             let before = emulator.bus().clock().total_dots();
 
@@ -67,4 +74,36 @@ pub fn run(emulator: &mut Emulator) -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+/// Translates host keyboard state into Game Boy buttons.
+fn read_keyboard(window: &mut Window) -> Buttons {
+    let mut buttons = Buttons::default();
+
+    // Release all emulated buttons if the window
+    // loses keyboard focus.
+    if !window.is_active() {
+        return buttons;
+    }
+
+    let mappings = [
+        (Key::Up, Button::Up),
+        (Key::Down, Button::Down),
+        (Key::Left, Button::Left),
+        (Key::Right, Button::Right),
+        (Key::X, Button::A),
+        (Key::Z, Button::B),
+        (Key::Enter, Button::Start),
+    ];
+
+    for (key, button) in mappings {
+        buttons.set(button, window.is_key_down(key));
+    }
+
+    buttons.set(
+        Button::Select,
+        window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift),
+    );
+
+    buttons
 }

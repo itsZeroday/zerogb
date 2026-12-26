@@ -5,6 +5,7 @@ use crate::cartridge::Cartridge;
 use crate::cpu::Cpu;
 use crate::cpu::StepKind;
 use crate::cpu::error::CpuError;
+use crate::joypad::Buttons;
 use crate::model::Model;
 
 /// Coordinates the Game Boy's hardware components.
@@ -55,6 +56,15 @@ impl Emulator {
     /// Returns a read-only reference to the memory bus.
     pub fn bus(&self) -> &Bus {
         &self.bus
+    }
+
+    /// Updates the physical joypad button state.
+    pub fn set_buttons(&mut self, buttons: Buttons) {
+        let interrupt_requested = self.bus.set_buttons(buttons);
+
+        if interrupt_requested {
+            self.cpu.wake_from_stop();
+        }
     }
 
     /// Advances the CPU by one instruction, interrupt,
@@ -226,5 +236,149 @@ mod tests {
         assert_eq!(emulator.cpu().registers.b, 0x12);
         assert_eq!(emulator.cpu().registers.hl(), 0xC134);
         assert_eq!(emulator.cpu().registers.pc, 0x0108);
+    }
+
+    #[test]
+    fn cpu_reads_joypad_input() {
+        use crate::joypad::{Button, Buttons};
+
+        let mut emulator = create_test_emulator(&[
+            0x3E, 0x10, // LD A, $10
+            0xE0, 0x00, // LDH ($FF00), A
+            0xF0, 0x00, // LDH A, ($FF00)
+        ]);
+
+        // Select action buttons.
+        emulator.run(2);
+
+        let mut buttons = Buttons::default();
+
+        buttons.set(Button::Start, true);
+
+        emulator.set_buttons(buttons);
+
+        // Read the joypad register.
+        emulator.step().unwrap();
+
+        assert_eq!(emulator.cpu().registers.a, 0xD7);
+    }
+
+    #[test]
+    fn joypad_wakes_halted_cpu() {
+        use crate::cpu::CpuState;
+        use crate::joypad::{Button, Buttons};
+
+        let mut emulator = create_test_emulator(&[
+            0xF3, // DI
+            0x3E, 0x10, // LD A, $10
+            0xE0, 0x00, // LDH ($FF00), A
+            0xEA, 0xFF, 0xFF, // LD ($FFFF), A
+            0x76, // HALT
+            0x00, // NOP
+        ]);
+
+        emulator.run(5);
+
+        assert_eq!(emulator.cpu().state(), CpuState::Halted);
+
+        let halted_pc = emulator.cpu().registers.pc;
+
+        let mut buttons = Buttons::default();
+
+        buttons.set(Button::Start, true);
+        emulator.set_buttons(buttons);
+
+        assert_eq!(emulator.bus().pending_interrupts(), 0x10);
+
+        emulator.step().unwrap();
+
+        assert_eq!(emulator.cpu().state(), CpuState::Running);
+
+        assert_eq!(emulator.cpu().registers.pc, halted_pc.wrapping_add(1));
+
+        // IME is disabled, so the interrupt was not serviced.
+        assert_eq!(emulator.bus().pending_interrupts(), 0x10);
+    }
+
+    #[test]
+    fn cpu_services_joypad_interrupt() {
+        use crate::cpu::CpuState;
+        use crate::joypad::{Button, Buttons};
+
+        let mut emulator = create_test_emulator(&[
+            0x3E, 0x10, // LD A, $10
+            0xE0, 0x00, // LDH ($FF00), A
+            0xEA, 0xFF, 0xFF, // LD ($FFFF), A
+            0xFB, // EI
+            0x76, // HALT
+            0x00, // NOP
+        ]);
+
+        emulator.run(5);
+
+        assert_eq!(emulator.cpu().state(), CpuState::Halted);
+
+        let return_address = emulator.cpu().registers.pc;
+
+        let mut buttons = Buttons::default();
+
+        buttons.set(Button::Start, true);
+        emulator.set_buttons(buttons);
+
+        assert_eq!(emulator.step(), Ok(20));
+
+        // The joypad interrupt vector.
+        assert_eq!(emulator.cpu().registers.pc, 0x0060);
+
+        assert_eq!(emulator.cpu().state(), CpuState::Running);
+
+        assert_eq!(emulator.bus().pending_interrupts(), 0);
+
+        let sp = emulator.cpu().registers.sp;
+
+        assert_eq!(emulator.bus().read_word(sp), return_address);
+    }
+
+    #[test]
+    fn joypad_wakes_stopped_cpu() {
+        use crate::cpu::CpuState;
+        use crate::joypad::{Button, Buttons};
+
+        let mut emulator = create_test_emulator(&[
+            0xF3, // DI
+            0x3E, 0x10, // LD A, $10
+            0xE0, 0x00, // LDH ($FF00), A
+            0x10, 0x00, // STOP
+            0x00, // NOP
+        ]);
+
+        emulator.run(4);
+
+        assert_eq!(emulator.cpu().state(), CpuState::Stopped);
+
+        let initial_dots = emulator.bus().clock().total_dots();
+
+        let mut buttons = Buttons::default();
+
+        // Up belongs to the unselected direction group.
+        buttons.set(Button::Up, true);
+
+        emulator.set_buttons(buttons);
+
+        assert_eq!(emulator.cpu().state(), CpuState::Stopped);
+
+        // Start belongs to the selected action group.
+        buttons.set(Button::Start, true);
+
+        emulator.set_buttons(buttons);
+
+        assert_eq!(emulator.cpu().state(), CpuState::Running);
+
+        // Input itself must not advance hardware time.
+        assert_eq!(emulator.bus().clock().total_dots(), initial_dots);
+
+        assert_eq!(emulator.step(), Ok(4));
+
+        assert_eq!(emulator.bus().clock().total_dots(), initial_dots + 4);
     }
 }

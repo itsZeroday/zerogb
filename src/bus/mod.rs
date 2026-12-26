@@ -1,5 +1,6 @@
 use crate::cartridge::Cartridge;
 use crate::clock::{CpuSpeed, HardwareClock};
+use crate::joypad::{Buttons, Joypad};
 use crate::model::Model;
 use crate::ppu::Ppu;
 use crate::timer::Timer;
@@ -12,6 +13,9 @@ const INTERRUPT_MASK: u8 = 0x1F;
 const VBLANK_INTERRUPT_MASK: u8 = 0x01;
 const STAT_INTERRUPT_MASK: u8 = 0x02;
 const TIMER_INTERRUPT_MASK: u8 = 0x04;
+const JOYPAD_INTERRUPT_MASK: u8 = 0x10;
+
+const JOYP_ADDRESS: u16 = 0xFF00;
 
 const KEY1_ADDRESS: u16 = 0xFF4D;
 const KEY1_SPEED_MASK: u8 = 0x80;
@@ -40,6 +44,7 @@ pub struct Bus {
 
     ppu: Ppu,
     timer: Timer,
+    joypad: Joypad,
 
     #[cfg(test)]
     flat_test_memory: Option<Box<[u8]>>,
@@ -73,6 +78,7 @@ impl Bus {
 
             ppu: Ppu::post_boot_with_mode(cgb_features_enabled),
             timer: Timer::new(model),
+            joypad: Joypad::post_boot(),
 
             #[cfg(test)]
             flat_test_memory: None,
@@ -92,6 +98,26 @@ impl Bus {
     /// Returns a read-only reference to the hardware timer.
     pub fn timer(&self) -> &Timer {
         &self.timer
+    }
+
+    /// Updates the physical joypad button state.
+    ///
+    /// Returns true when a falling edge generates
+    /// a joypad interrupt request.
+    pub(crate) fn set_buttons(&mut self, buttons: Buttons) -> bool {
+        // Preserve independent CPU reference testing.
+        #[cfg(test)]
+        if self.flat_test_memory.is_some() {
+            return false;
+        }
+
+        let interrupt_requested = self.joypad.set_buttons(buttons);
+
+        if interrupt_requested {
+            self.request_interrupt(JOYPAD_INTERRUPT_MASK);
+        }
+
+        interrupt_requested
     }
 
     /// Returns the current CPU clock speed.
@@ -241,6 +267,9 @@ impl Bus {
             // Unusable memory.
             0xFEA0..=0xFEFF => 0xFF,
 
+            // Joypad input register.
+            JOYP_ADDRESS => self.joypad.read(),
+
             // Hardware timer registers.
             0xFF04..=0xFF07 => self.timer.read_register(address),
 
@@ -310,6 +339,13 @@ impl Bus {
 
             // Ignore writes to unusable memory.
             0xFEA0..=0xFEFF => {}
+
+            // Joypad input register.
+            JOYP_ADDRESS => {
+                if self.joypad.write(value) {
+                    self.request_interrupt(JOYPAD_INTERRUPT_MASK);
+                }
+            }
 
             // Hardware timer registers.
             0xFF04..=0xFF07 => {
@@ -1681,5 +1717,138 @@ mod tests {
 
             assert_eq!(bus.read_byte(address), 0xFF);
         }
+    }
+
+    #[test]
+    fn routes_joypad_register() {
+        let mut bus = create_test_bus();
+
+        assert_eq!(bus.read_byte(0xFF00), 0xCF);
+
+        bus.write_byte(0xFF00, 0x30);
+        assert_eq!(bus.read_byte(0xFF00), 0xFF);
+
+        bus.write_byte(0xFF00, 0x10);
+        assert_eq!(bus.read_byte(0xFF00), 0xDF);
+    }
+
+    #[test]
+    fn joypad_requests_interrupt_without_enable() {
+        use crate::joypad::Button;
+
+        let mut bus = create_test_bus();
+        let mut buttons = Buttons::default();
+
+        bus.write_byte(0xFF00, 0x10);
+
+        buttons.set(Button::Start, true);
+
+        assert!(bus.set_buttons(buttons));
+
+        assert_eq!(bus.read_byte(0xFF00), 0xD7);
+        assert_eq!(bus.read_byte(0xFF0F), 0xF0);
+
+        // IF is set even though IE is disabled.
+        assert_eq!(bus.pending_interrupts(), 0);
+
+        bus.write_byte(0xFFFF, 0x10);
+
+        assert_eq!(bus.pending_interrupts(), 0x10);
+    }
+
+    #[test]
+    fn held_joypad_button_does_not_retrigger_interrupt() {
+        use crate::joypad::Button;
+
+        let mut bus = create_test_bus();
+        let mut buttons = Buttons::default();
+
+        bus.write_byte(0xFF00, 0x10);
+
+        buttons.set(Button::A, true);
+
+        assert!(bus.set_buttons(buttons));
+
+        // Acknowledge the interrupt while A remains pressed.
+        bus.acknowledge_interrupt(0x10);
+
+        assert!(!bus.set_buttons(buttons));
+        assert_eq!(bus.read_byte(0xFF0F) & 0x10, 0);
+
+        // Release A.
+        buttons.set(Button::A, false);
+
+        assert!(!bus.set_buttons(buttons));
+
+        // Press A again.
+        buttons.set(Button::A, true);
+
+        assert!(bus.set_buttons(buttons));
+        assert_eq!(bus.read_byte(0xFF0F) & 0x10, 0x10);
+    }
+
+    #[test]
+    fn joypad_selection_write_can_request_interrupt() {
+        use crate::joypad::Button;
+
+        let mut bus = create_test_bus();
+        let mut buttons = Buttons::default();
+
+        // Select only direction buttons.
+        bus.write_byte(0xFF00, 0x20);
+
+        buttons.set(Button::Start, true);
+
+        assert!(!bus.set_buttons(buttons));
+
+        // Select action buttons while Start is held.
+        bus.write_byte(0xFF00, 0x10);
+
+        assert_eq!(bus.read_byte(0xFF00), 0xD7);
+        assert_eq!(bus.read_byte(0xFF0F) & 0x10, 0x10);
+    }
+
+    #[test]
+    fn joypad_preserves_other_interrupts_and_clock() {
+        use crate::joypad::Button;
+
+        let mut bus = create_test_bus();
+        let mut buttons = Buttons::default();
+
+        bus.request_interrupt(0x05);
+
+        bus.write_byte(0xFF00, 0x10);
+
+        buttons.set(Button::A, true);
+        bus.set_buttons(buttons);
+
+        // VBlank, timer, and joypad remain requested.
+        assert_eq!(bus.read_byte(0xFF0F), 0xF5);
+
+        assert_eq!(bus.clock().total_dots(), 0);
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 0);
+    }
+
+    #[test]
+    fn flat_test_memory_bypasses_joypad_hardware() {
+        use crate::joypad::Button;
+
+        let mut bus = create_test_bus();
+
+        bus.enable_flat_test_memory();
+
+        bus.write_byte(0xFF00, 0x42);
+        bus.write_byte(0xFF0F, 0x00);
+
+        let mut buttons = Buttons::default();
+
+        buttons.set(Button::Start, true);
+
+        assert!(!bus.set_buttons(buttons));
+
+        // FF00 remains ordinary memory in flat test mode.
+        assert_eq!(bus.read_byte(0xFF00), 0x42);
+        assert_eq!(bus.read_byte(0xFF0F), 0x00);
+        assert_eq!(bus.pending_interrupts(), 0);
     }
 }

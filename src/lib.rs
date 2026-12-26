@@ -5,6 +5,7 @@ pub mod cartridge;
 pub mod clock;
 pub mod cpu;
 pub mod emulator;
+pub mod joypad;
 pub mod model;
 pub mod ppu;
 pub mod timer;
