@@ -10,7 +10,7 @@ mod video_memory;
 use framebuffer::Framebuffer;
 use palette::ColorPalettes;
 use registers::LcdRegisters;
-use renderer::{BackgroundRegisters, render_background_scanline};
+use renderer::{BackgroundRegisters, WindowLine, render_background_scanline};
 use timing::{PpuTiming, TimingEvent};
 use video_memory::VideoMemory;
 
@@ -48,6 +48,8 @@ pub struct Ppu {
     color_palettes: ColorPalettes,
 
     framebuffer: Framebuffer,
+    window_y_triggered: bool,
+    window_line: u8,
 
     cgb_mode: bool,
 }
@@ -68,6 +70,9 @@ impl Ppu {
             color_palettes: ColorPalettes::new(),
 
             framebuffer: Framebuffer::new(),
+
+            window_y_triggered: false,
+            window_line: 0,
 
             cgb_mode,
 
@@ -110,6 +115,9 @@ impl Ppu {
 
         if was_enabled != is_enabled {
             self.timing.reset();
+
+            self.window_y_triggered = false;
+            self.window_line = 0;
 
             if !is_enabled {
                 self.framebuffer.clear();
@@ -270,6 +278,15 @@ impl Ppu {
         }
 
         while dots > 0 {
+            // Evaluate the vertical window condition at
+            // the beginning of each visible scanline.
+            if self.timing.dot() == 0
+                && self.scanline() < VISIBLE_SCANLINES
+                && self.scanline() == self.read_register(0xFF4A)
+            {
+                self.window_y_triggered = true;
+            }
+
             let event = self.timing.advance_to_boundary(&mut dots);
 
             match event {
@@ -287,8 +304,12 @@ impl Ppu {
                 }
 
                 Some(TimingEvent::EnterVBlank) => {
-                    // All 144 visible scanlines have been drawn.
+                    // Publish the completed visible frame.
                     self.framebuffer.publish();
+
+                    // Window state must restart for the next frame.
+                    self.window_y_triggered = false;
+                    self.window_line = 0;
 
                     self.vblank_count += 1;
                     events.vblank_entries += 1;
@@ -395,13 +416,54 @@ impl Ppu {
         self.cgb_mode
     }
 
+    /// Determines whether the window participates in
+    /// the current visible scanline.
+    fn current_window_line(&self) -> Option<WindowLine> {
+        let lcdc = self.lcdc();
+
+        if !self.lcd_enabled() {
+            return None;
+        }
+
+        if !self.window_y_triggered {
+            return None;
+        }
+
+        // LCDC bit 5 enables the window.
+        if lcdc & 0x20 == 0 {
+            return None;
+        }
+
+        // On DMG, disabling the background also
+        // disables the window.
+        if !self.cgb_mode && lcdc & 0x01 == 0 {
+            return None;
+        }
+
+        let wx = self.read_register(0xFF4B);
+
+        // WX values above 166 place the window offscreen.
+        if wx > 166 {
+            return None;
+        }
+
+        Some(WindowLine {
+            start_x: i16::from(wx) - 7,
+            row: self.window_line,
+        })
+    }
+
     /// Renders the current visible background scanline.
+    /// Renders the current visible background
+    /// and window scanline.
     fn render_scanline(&mut self) {
         let scanline = self.scanline();
 
         if usize::from(scanline) >= SCREEN_HEIGHT {
             return;
         }
+
+        let window = self.current_window_line();
 
         let registers = BackgroundRegisters {
             lcdc: self.lcdc(),
@@ -412,6 +474,8 @@ impl Ppu {
             bg_palette: self.read_register(0xFF47),
 
             cgb_mode: self.cgb_mode,
+
+            window,
         };
 
         let bank_zero = self
@@ -433,6 +497,12 @@ impl Ppu {
         );
 
         self.framebuffer.write_scanline(scanline, &pixels);
+
+        // Advance the internal row only when the
+        // window has contributed visible pixels.
+        if window.is_some() {
+            self.window_line += 1;
+        }
     }
 }
 #[cfg(test)]
@@ -1008,5 +1078,160 @@ mod tests {
         assert_eq!(ppu.published_frames(), 1);
 
         assert!(ppu.framebuffer().iter().all(|&pixel| pixel == 0xFF0000));
+    }
+    #[test]
+    fn renders_window_at_configured_position() {
+        let mut ppu = Ppu::post_boot();
+
+        ppu.write_register(0xFF40, 0x00);
+        ppu.write_register(0xFF47, 0xE4);
+
+        // Background tile zero: color index 1.
+        // Window tile one: color index 2.
+        for row in 0..8_u16 {
+            ppu.write_vram(0x8000 + row * 2, 0xFF);
+            ppu.write_vram(0x8011 + row * 2, 0xFF);
+        }
+
+        // Window tile map selects tile one.
+        ppu.write_vram(0x9C00, 1);
+
+        // Window begins at screen X=8, Y=2.
+        ppu.write_register(0xFF4B, 15);
+        ppu.write_register(0xFF4A, 2);
+
+        // Background scrolling must not affect the window.
+        ppu.write_register(0xFF43, 3);
+
+        ppu.write_register(0xFF40, 0xF1);
+
+        ppu.advance(DOTS_PER_SCANLINE * u32::from(VISIBLE_SCANLINES));
+
+        let pixels = ppu.framebuffer();
+
+        // Background above the window.
+        assert_eq!(pixels[SCREEN_WIDTH + 8], 0xAAAAAA);
+
+        // Background to the left of the window.
+        assert_eq!(pixels[2 * SCREEN_WIDTH + 7], 0xAAAAAA);
+
+        // First window pixel.
+        assert_eq!(pixels[2 * SCREEN_WIDTH + 8], 0x555555);
+    }
+    #[test]
+    fn window_counter_pauses_when_hidden() {
+        let mut ppu = Ppu::post_boot();
+
+        ppu.write_register(0xFF40, 0x00);
+        ppu.write_register(0xFF47, 0xE4);
+
+        // Window tile one.
+        ppu.write_vram(0x9C00, 1);
+
+        // Window row zero: color one.
+        ppu.write_vram(0x8010, 0xFF);
+
+        // Window row one: color two.
+        ppu.write_vram(0x8013, 0xFF);
+
+        ppu.write_register(0xFF4A, 0);
+        ppu.write_register(0xFF4B, 7);
+
+        ppu.write_register(0xFF40, 0xF1);
+
+        // Render the first visible window line.
+        ppu.advance(DOTS_PER_SCANLINE);
+
+        assert_eq!(ppu.window_line, 1);
+
+        // Hide the window for two scanlines.
+        ppu.write_register(0xFF4B, 167);
+
+        ppu.advance(DOTS_PER_SCANLINE * 2);
+
+        assert_eq!(ppu.window_line, 1);
+
+        // Restore the window.
+        ppu.write_register(0xFF4B, 7);
+
+        ppu.advance(DOTS_PER_SCANLINE);
+
+        assert_eq!(ppu.window_line, 2);
+
+        // Complete the visible frame.
+        ppu.advance(DOTS_PER_SCANLINE * (u32::from(VISIBLE_SCANLINES) - 4));
+
+        let pixels = ppu.framebuffer();
+
+        assert_eq!(pixels[0], 0xAAAAAA);
+        assert_eq!(pixels[SCREEN_WIDTH], 0xFFFFFF);
+        assert_eq!(pixels[2 * SCREEN_WIDTH], 0xFFFFFF);
+        assert_eq!(pixels[3 * SCREEN_WIDTH], 0x555555);
+    }
+    #[test]
+    fn window_vertical_condition_remains_latched() {
+        let mut ppu = Ppu::post_boot();
+
+        ppu.write_register(0xFF40, 0x00);
+
+        ppu.write_register(0xFF4A, 2);
+        ppu.write_register(0xFF4B, 7);
+
+        ppu.write_register(0xFF40, 0xF1);
+
+        // First two scanlines precede WY.
+        ppu.advance(DOTS_PER_SCANLINE * 2);
+
+        assert_eq!(ppu.window_line, 0);
+
+        // Render scanline two.
+        ppu.advance(DOTS_PER_SCANLINE);
+
+        assert!(ppu.window_y_triggered);
+        assert_eq!(ppu.window_line, 1);
+
+        // Changing WY does not undo our latched
+        // vertical match during the frame.
+        ppu.write_register(0xFF4A, 100);
+
+        ppu.advance(DOTS_PER_SCANLINE);
+
+        assert!(ppu.window_y_triggered);
+        assert_eq!(ppu.window_line, 2);
+    }
+    #[test]
+    fn resets_window_state_at_vblank_and_lcd_disable() {
+        let mut ppu = Ppu::post_boot();
+
+        ppu.write_register(0xFF40, 0x00);
+
+        ppu.write_register(0xFF4A, 0);
+        ppu.write_register(0xFF4B, 7);
+
+        ppu.write_register(0xFF40, 0xF1);
+
+        ppu.advance(DOTS_PER_SCANLINE * 2);
+
+        assert!(ppu.window_y_triggered);
+        assert_eq!(ppu.window_line, 2);
+
+        // Disabling the LCD resets window state.
+        ppu.write_register(0xFF40, 0x00);
+
+        assert!(!ppu.window_y_triggered);
+        assert_eq!(ppu.window_line, 0);
+
+        ppu.write_register(0xFF40, 0xF1);
+
+        ppu.advance(DOTS_PER_SCANLINE);
+
+        assert_eq!(ppu.window_line, 1);
+
+        // Advance to VBlank.
+        ppu.advance(DOTS_PER_SCANLINE * (u32::from(VISIBLE_SCANLINES) - 1));
+
+        assert_eq!(ppu.mode(), PpuMode::VBlank);
+        assert!(!ppu.window_y_triggered);
+        assert_eq!(ppu.window_line, 0);
     }
 }

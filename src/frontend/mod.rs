@@ -47,6 +47,11 @@ pub fn run(emulator: &mut Emulator) -> Result<(), Box<dyn Error>> {
 
         emulator.set_buttons(buttons);
 
+        // Print diagnostics once per F1 keypress.
+        if window.is_key_pressed(Key::F1, minifb::KeyRepeat::No) {
+            print_diagnostics(emulator);
+        }
+
         while pacer.has_work() {
             let before = emulator.bus().clock().total_dots();
 
@@ -106,4 +111,100 @@ fn read_keyboard(window: &mut Window) -> Buttons {
     );
 
     buttons
+}
+/// Prints a snapshot of the current emulation state.
+fn print_diagnostics(emulator: &Emulator) {
+    let cpu = emulator.cpu();
+    let bus = emulator.bus();
+    let ppu = bus.ppu();
+
+    let lcdc = ppu.lcdc();
+
+    println!();
+    println!("================================");
+    println!("       ZeroGB Diagnostics");
+    println!("================================");
+
+    println!("CPU State:       {:?}", cpu.state());
+    println!("PC:              0x{:04X}", cpu.registers.pc);
+    println!("SP:              0x{:04X}", cpu.registers.sp);
+    println!("CPU Speed:       {:?}", bus.cpu_speed());
+    println!("CPU Cycles:      {}", cpu.total_cycles());
+    println!("Hardware Dots:   {}", bus.clock().total_dots());
+
+    println!();
+    println!("Interrupts and Input");
+    println!("--------------------------------");
+
+    println!("IE:              0x{:02X}", bus.read_byte(0xFFFF));
+    println!("IF:              0x{:02X}", bus.read_byte(0xFF0F));
+
+    println!("Pending:         0x{:02X}", bus.pending_interrupts());
+
+    println!("JOYP:            0x{:02X}", bus.read_byte(0xFF00));
+
+    println!();
+    println!("Video Hardware");
+    println!("--------------------------------");
+
+    println!("LCD Enabled:     {}", ppu.lcd_enabled());
+    println!("LCDC:            0x{:02X}", lcdc);
+    println!("STAT:            0x{:02X}", ppu.stat());
+    println!("LY:              {}", ppu.ly());
+    println!("LYC:             {}", ppu.lyc());
+    println!("PPU Mode:        {:?}", ppu.mode());
+    println!("Current Dot:     {}", ppu.dot());
+
+    println!("Published Frames: {}", ppu.published_frames());
+
+    println!("Completed Frames: {}", ppu.completed_frames());
+
+    println!("CGB Mode:        {}", ppu.cgb_mode());
+
+    println!();
+    println!("Background and Window");
+    println!("--------------------------------");
+
+    println!("SCX:             {}", bus.read_byte(0xFF43));
+    println!("SCY:             {}", bus.read_byte(0xFF42));
+    println!("WX:              {}", bus.read_byte(0xFF4B));
+    println!("WY:              {}", bus.read_byte(0xFF4A));
+
+    println!("Window Enabled:  {}", lcdc & 0x20 != 0);
+    println!("Objects Enabled: {}", lcdc & 0x02 != 0);
+
+    println!(
+        "Window Tile Map: {}",
+        if lcdc & 0x40 != 0 { "0x9C00" } else { "0x9800" }
+    );
+
+    println!(
+        "Background Map:  {}",
+        if lcdc & 0x08 != 0 { "0x9C00" } else { "0x9800" }
+    );
+
+    println!();
+    println!("Video Memory");
+    println!("--------------------------------");
+
+    for bank in 0..2 {
+        if let Some(memory) = ppu.vram_bank(bank) {
+            let used = memory.iter().filter(|&&byte| byte != 0).count();
+
+            println!(
+                "VRAM Bank {}:     {} / {} nonzero",
+                bank,
+                used,
+                memory.len()
+            );
+        }
+    }
+
+    let oam_used = ppu.oam_bytes().iter().filter(|&&byte| byte != 0).count();
+
+    println!("OAM:             {} / 160 nonzero", oam_used);
+
+    println!("ROM Bank:        {}", bus.cartridge().selected_rom_bank());
+
+    println!("================================");
 }

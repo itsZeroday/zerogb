@@ -17,7 +17,18 @@ const ATTRIBUTE_VRAM_BANK: u8 = 0x08;
 const ATTRIBUTE_FLIP_X: u8 = 0x20;
 const ATTRIBUTE_FLIP_Y: u8 = 0x40;
 
-/// LCD register values required to render the background.
+const LCDC_WINDOW_TILE_MAP: u8 = 0x40;
+
+/// Describes the window's position and internal
+/// row for the current scanline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WindowLine {
+    pub(super) start_x: i16,
+    pub(super) row: u8,
+}
+
+/// LCD configuration required to render the
+/// background and window layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BackgroundRegisters {
     pub(super) lcdc: u8,
@@ -25,6 +36,8 @@ pub(super) struct BackgroundRegisters {
     pub(super) scroll_y: u8,
     pub(super) bg_palette: u8,
     pub(super) cgb_mode: bool,
+
+    pub(super) window: Option<WindowLine>,
 }
 
 /// Decodes one pixel from the two bytes of a tile row.
@@ -49,10 +62,10 @@ fn tile_data_offset(tile_index: u8, unsigned: bool) -> usize {
         (0x1000 + signed_index * 16) as usize
     }
 }
-
-/// Renders one complete background scanline.
+/// Renders one complete background and window scanline.
 ///
 /// This function does not modify VRAM or PPU timing.
+/// Window visibility is determined by the PPU coordinator.
 pub(super) fn render_background_scanline(
     vram_bank_zero: &[u8],
     vram_bank_one: &[u8],
@@ -66,15 +79,19 @@ pub(super) fn render_background_scanline(
         return pixels;
     }
 
-    // In DMG mode, LCDC bit zero disables the background.
-    //
-    // In CGB mode, it controls background/object priority
-    // instead and must not disable background rendering.
+    // DMG bit zero disables both background and window.
+    // Native CGB mode uses it for priority instead.
     if !registers.cgb_mode && registers.lcdc & LCDC_BG_ENABLE == 0 {
         return pixels;
     }
 
-    let map_base = if registers.lcdc & LCDC_BG_TILE_MAP != 0 {
+    let background_map = if registers.lcdc & LCDC_BG_TILE_MAP != 0 {
+        TILE_MAP_ONE
+    } else {
+        TILE_MAP_ZERO
+    };
+
+    let window_map = if registers.lcdc & LCDC_WINDOW_TILE_MAP != 0 {
         TILE_MAP_ONE
     } else {
         TILE_MAP_ZERO
@@ -84,21 +101,35 @@ pub(super) fn render_background_scanline(
 
     let background_y = registers.scroll_y.wrapping_add(scanline);
 
-    let tile_y = usize::from(background_y / 8);
-    let pixel_y = background_y % 8;
-
     for (screen_x, pixel) in pixels.iter_mut().enumerate() {
-        let background_x = registers.scroll_x.wrapping_add(screen_x as u8);
+        // Determine whether this pixel comes from
+        // the background or the window.
+        let (map_base, layer_x, layer_y) = match registers.window {
+            Some(window) if screen_x as i16 >= window.start_x => (
+                window_map,
+                (screen_x as i16 - window.start_x) as u8,
+                window.row,
+            ),
 
-        let tile_x = usize::from(background_x / 8);
-        let pixel_x = background_x % 8;
+            _ => (
+                background_map,
+                registers.scroll_x.wrapping_add(screen_x as u8),
+                background_y,
+            ),
+        };
+
+        let tile_x = usize::from(layer_x / 8);
+        let tile_y = usize::from(layer_y / 8);
+
+        let pixel_x = layer_x % 8;
+        let pixel_y = layer_y % 8;
 
         let map_offset = map_base + tile_y * TILE_MAP_WIDTH + tile_x;
 
-        // Background tile indices always come from VRAM bank 0.
+        // Both layers read tile indices from VRAM bank 0.
         let tile_index = vram_bank_zero[map_offset];
 
-        // CGB tile attributes come from VRAM bank 1.
+        // Native CGB attributes come from VRAM bank 1.
         let attributes = if registers.cgb_mode {
             vram_bank_one[map_offset]
         } else {
@@ -154,9 +185,9 @@ mod tests {
             scroll_y: 0,
             bg_palette: 0xE4,
             cgb_mode,
+            window: None,
         }
     }
-
     #[test]
     fn decodes_all_four_tile_color_indices() {
         let low = 0b1010_0000;
@@ -345,5 +376,103 @@ mod tests {
         let pixels = render_background_scanline(&bank_zero, &bank_one, &palettes, registers, 0);
 
         assert_eq!(pixels[0], 0xFF0000);
+    }
+
+    #[test]
+    fn clips_window_at_left_screen_edge() {
+        let mut bank_zero = [0; 8192];
+        let bank_one = [0; 8192];
+
+        let palettes = ColorPalettes::new();
+
+        let mut registers = create_registers(false);
+
+        registers.lcdc |= 0x60;
+
+        registers.window = Some(WindowLine {
+            start_x: -7,
+            row: 0,
+        });
+
+        // The rightmost pixel of tile zero.
+        bank_zero[0] = 0b00000001;
+
+        let pixels = render_background_scanline(&bank_zero, &bank_one, &palettes, registers, 0);
+
+        assert_eq!(pixels[0], 0xAAAAAA);
+        assert_eq!(pixels[1], 0xFFFFFF);
+    }
+
+    #[test]
+    fn window_uses_signed_tile_addressing() {
+        let mut bank_zero = [0; 8192];
+        let bank_one = [0; 8192];
+
+        let palettes = ColorPalettes::new();
+
+        let mut registers = create_registers(false);
+
+        registers.lcdc |= 0x60;
+        registers.lcdc &= !LCDC_TILE_DATA;
+
+        registers.window = Some(WindowLine { start_x: 0, row: 0 });
+
+        // Signed tile zero resolves to VRAM offset 0x1000.
+        bank_zero[0x1000] = 0xFF;
+
+        let pixels = render_background_scanline(&bank_zero, &bank_one, &palettes, registers, 0);
+
+        assert_eq!(pixels[0], 0xAAAAAA);
+    }
+
+    #[test]
+    fn dmg_background_disable_hides_window() {
+        let bank_zero = [0xFF; 8192];
+        let bank_one = [0; 8192];
+
+        let palettes = ColorPalettes::new();
+
+        let mut registers = create_registers(false);
+
+        registers.lcdc |= 0x60;
+        registers.lcdc &= !LCDC_BG_ENABLE;
+
+        registers.window = Some(WindowLine { start_x: 0, row: 0 });
+
+        let pixels = render_background_scanline(&bank_zero, &bank_one, &palettes, registers, 0);
+
+        assert!(pixels.iter().all(|&pixel| pixel == 0xFFFFFF));
+    }
+
+    #[test]
+    fn renders_cgb_window_attributes_and_palette() {
+        let bank_zero = [0; 8192];
+        let mut bank_one = [0; 8192];
+
+        let mut palettes = ColorPalettes::new();
+
+        let mut registers = create_registers(true);
+
+        registers.lcdc |= 0x60;
+        registers.lcdc &= !LCDC_BG_ENABLE;
+
+        registers.window = Some(WindowLine { start_x: 8, row: 0 });
+
+        // Palette 3, color 1: pure red.
+        palettes.write_register(0xFF68, 0x9A, true);
+        palettes.write_register(0xFF69, 0x1F, true);
+        palettes.write_register(0xFF69, 0x00, true);
+
+        // Palette 3, VRAM bank 1, flip X and flip Y.
+        bank_one[0x1C00] = 0x6B;
+
+        // Bottom-right pixel of tile zero.
+        bank_one[14] = 0b00000001;
+
+        let pixels = render_background_scanline(&bank_zero, &bank_one, &palettes, registers, 0);
+
+        assert_eq!(pixels[7], 0xFFFFFF);
+        assert_eq!(pixels[8], 0xFF0000);
+        assert_eq!(pixels[9], 0xFFFFFF);
     }
 }
