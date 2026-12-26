@@ -504,6 +504,16 @@ impl Ppu {
             self.window_line += 1;
         }
     }
+
+    /// Reads VRAM through the DMA hardware interface.
+    pub(crate) fn dma_read_vram(&self, address: u16) -> u8 {
+        self.video_memory.read_vram(address)
+    }
+
+    /// Writes OAM through the DMA hardware interface.
+    pub(crate) fn dma_write_oam(&mut self, address: u16, value: u8) {
+        self.video_memory.write_oam(address, value);
+    }
 }
 #[cfg(test)]
 mod tests {

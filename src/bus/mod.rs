@@ -1,3 +1,6 @@
+mod oam_dma;
+
+use self::oam_dma::OamDma;
 use crate::cartridge::Cartridge;
 use crate::clock::{CpuSpeed, HardwareClock};
 use crate::joypad::{Buttons, Joypad};
@@ -23,6 +26,8 @@ const KEY1_PREPARE_MASK: u8 = 0x01;
 const KEY1_UNUSED_MASK: u8 = 0x7E;
 const VBK_ADDRESS: u16 = 0xFF4F;
 const VBK_UNUSED_MASK: u8 = 0xFE;
+const OAM_DMA_ADDRESS: u16 = 0xFF46;
+const OAM_START_ADDRESS: u16 = 0xFE00;
 
 /// Connects the Game Boy's hardware components.
 #[derive(Debug)]
@@ -45,6 +50,7 @@ pub struct Bus {
     ppu: Ppu,
     timer: Timer,
     joypad: Joypad,
+    oam_dma: OamDma,
 
     #[cfg(test)]
     flat_test_memory: Option<Box<[u8]>>,
@@ -79,10 +85,21 @@ impl Bus {
             ppu: Ppu::post_boot_with_mode(cgb_features_enabled),
             timer: Timer::new(model),
             joypad: Joypad::post_boot(),
+            oam_dma: OamDma::new(),
 
             #[cfg(test)]
             flat_test_memory: None,
         }
+    }
+
+    /// Returns whether an OAM DMA transfer is in progress.
+    pub fn oam_dma_active(&self) -> bool {
+        self.oam_dma.active()
+    }
+
+    /// Returns the number of completed OAM DMA transfers.
+    pub fn completed_oam_dma_transfers(&self) -> u64 {
+        self.oam_dma.completed_transfers()
     }
 
     /// Returns a read-only reference to the hardware clock.
@@ -198,6 +215,9 @@ impl Bus {
             return;
         }
 
+        // OAM DMA operates using CPU T-cycles.
+        self.advance_oam_dma(cycles);
+
         // The timer operates using CPU T-cycles.
         let timer_interrupts = self.timer.advance(cycles);
 
@@ -262,7 +282,13 @@ impl Bus {
             0xE000..=0xFDFF => self.wram[(address - 0xE000) as usize],
 
             // Object Attribute Memory.
-            0xFE00..=0xFE9F => self.ppu.read_oam(address),
+            0xFE00..=0xFE9F => {
+                if self.oam_dma.active() {
+                    0xFF
+                } else {
+                    self.ppu.read_oam(address)
+                }
+            }
 
             // Unusable memory.
             0xFEA0..=0xFEFF => 0xFF,
@@ -292,6 +318,9 @@ impl Bus {
 
             // Interrupt enable.
             0xFFFF => self.interrupt_enable,
+
+            // OAM DMA register.
+            OAM_DMA_ADDRESS => self.oam_dma.read_register(),
 
             // Unimplemented memory regions.
             _ => 0xFF,
@@ -334,7 +363,9 @@ impl Bus {
 
             // Object Attribute Memory.
             0xFE00..=0xFE9F => {
-                self.ppu.write_oam(address, value);
+                if !self.oam_dma.active() {
+                    self.ppu.write_oam(address, value);
+                }
             }
 
             // Ignore writes to unusable memory.
@@ -384,6 +415,9 @@ impl Bus {
             0xFFFF => {
                 self.interrupt_enable = value;
             }
+
+            // Start an OAM DMA transfer.
+            OAM_DMA_ADDRESS => self.oam_dma.start(value),
 
             // Ignore writes to unimplemented memory.
             _ => {}
@@ -463,6 +497,40 @@ impl Bus {
     fn write_cgb_palette(&mut self, address: u16, value: u8) {
         if self.cgb_features_enabled {
             self.ppu.write_color_palette(address, value);
+        }
+    }
+
+    /// Reads a source byte for an OAM DMA transfer.
+    fn read_oam_dma_source(&self, address: u16) -> u8 {
+        match address {
+            // DMA reads VRAM independently of CPU access checks.
+            0x8000..=0x9FFF => self.ppu.dma_read_vram(address),
+
+            // Cartridge ROM, cartridge RAM, and work RAM.
+            0x0000..=0x7FFF | 0xA000..=0xDFFF => self.read_byte(address),
+
+            // Provisional handling of unsupported source pages.
+            _ => 0xFF,
+        }
+    }
+
+    /// Advances the OAM DMA controller and transfers available bytes.
+    fn advance_oam_dma(&mut self, cycles: u32) {
+        if !self.oam_dma.active() {
+            return;
+        }
+
+        let source_base = u16::from(self.oam_dma.read_register()) << 8;
+
+        let offsets = self.oam_dma.advance(cycles);
+
+        for offset in offsets {
+            let source = source_base + offset;
+            let destination = OAM_START_ADDRESS + offset;
+
+            let value = self.read_oam_dma_source(source);
+
+            self.ppu.dma_write_oam(destination, value);
         }
     }
 }
@@ -1067,12 +1135,13 @@ mod tests {
             assert_eq!(bus.read_byte(address), value);
         }
 
-        // DMA must remain outside ordinary LCD register routing.
+        // DMA is handled independently of LCD registers.
         assert_eq!(bus.read_byte(0xFF46), 0xFF);
 
-        bus.write_byte(0xFF46, 0x12);
+        bus.write_byte(0xFF46, 0xC0);
 
-        assert_eq!(bus.read_byte(0xFF46), 0xFF);
+        assert_eq!(bus.read_byte(0xFF46), 0xC0);
+        assert!(bus.oam_dma_active());
     }
 
     #[test]
@@ -1850,5 +1919,140 @@ mod tests {
         assert_eq!(bus.read_byte(0xFF00), 0x42);
         assert_eq!(bus.read_byte(0xFF0F), 0x00);
         assert_eq!(bus.pending_interrupts(), 0);
+    }
+
+    #[test]
+    fn transfers_wram_into_oam_using_dma() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF40, 0);
+
+        for offset in 0..160u16 {
+            bus.write_byte(0xC000 + offset, (offset + 1) as u8);
+        }
+
+        bus.write_byte(0xFF46, 0xC0);
+
+        assert!(bus.oam_dma_active());
+
+        // Starting DMA must not instantly copy all bytes.
+        assert_eq!(bus.ppu().oam_bytes()[0], 0);
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.ppu().oam_bytes()[0], 1);
+        assert_eq!(bus.ppu().oam_bytes()[1], 0);
+
+        bus.advance_cpu_cycles(636);
+
+        assert!(!bus.oam_dma_active());
+
+        for offset in 0..160u16 {
+            assert_eq!(bus.read_byte(0xFE00 + offset), (offset + 1) as u8);
+        }
+
+        assert_eq!(bus.completed_oam_dma_transfers(), 1);
+    }
+
+    #[test]
+    fn dma_bypasses_cpu_oam_access_restrictions() {
+        let mut bus = create_test_bus();
+
+        // The PPU starts in Mode 2.
+        assert!(!bus.ppu().cpu_can_access_oam());
+
+        bus.write_byte(0xC000, 0x42);
+        bus.write_byte(0xFF46, 0xC0);
+
+        bus.advance_cpu_cycles(4);
+
+        // DMA accessed OAM despite the PPU being in Mode 2.
+        assert_eq!(bus.ppu().oam_bytes()[0], 0x42);
+
+        // The CPU still cannot access OAM.
+        assert_eq!(bus.read_byte(0xFE00), 0xFF);
+    }
+
+    #[test]
+    fn cpu_cannot_access_oam_during_dma() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF40, 0);
+        bus.write_byte(0xFE00, 0x12);
+        bus.write_byte(0xC000, 0x42);
+
+        bus.write_byte(0xFF46, 0xC0);
+
+        assert_eq!(bus.read_byte(0xFE00), 0xFF);
+
+        bus.write_byte(0xFE00, 0x99);
+
+        assert_eq!(bus.ppu().oam_bytes()[0], 0x12);
+
+        bus.advance_cpu_cycles(640);
+
+        assert_eq!(bus.read_byte(0xFE00), 0x42);
+
+        bus.write_byte(0xFE00, 0x77);
+
+        assert_eq!(bus.read_byte(0xFE00), 0x77);
+    }
+
+    #[test]
+    fn dma_duration_follows_cpu_speed() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0);
+
+        let initial_dots = bus.clock().total_dots();
+
+        bus.write_byte(0xFF46, 0xC0);
+        bus.advance_cpu_cycles(640);
+
+        assert!(!bus.oam_dma_active());
+
+        assert_eq!(bus.clock().total_dots() - initial_dots, 640);
+
+        // Enter CGB double-speed mode.
+        bus.write_byte(0xFF4D, 0x01);
+        assert!(bus.complete_stop());
+
+        let initial_dots = bus.clock().total_dots();
+
+        bus.write_byte(0xFF46, 0xC0);
+        bus.advance_cpu_cycles(640);
+
+        assert!(!bus.oam_dma_active());
+
+        assert_eq!(bus.clock().total_dots() - initial_dots, 320);
+
+        assert_eq!(bus.completed_oam_dma_transfers(), 2);
+    }
+
+    #[test]
+    fn dma_does_not_request_an_interrupt() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF40, 0);
+        bus.write_byte(0xFF0F, 0);
+
+        bus.write_byte(0xFF46, 0xC0);
+        bus.advance_cpu_cycles(640);
+
+        assert_eq!(bus.read_byte(0xFF0F), 0xE0);
+    }
+
+    #[test]
+    fn flat_test_memory_bypasses_dma_hardware() {
+        let mut bus = create_test_bus();
+
+        bus.enable_flat_test_memory();
+
+        bus.write_byte(0xFF46, 0xC0);
+        bus.advance_cpu_cycles(640);
+
+        assert_eq!(bus.read_byte(0xFF46), 0xC0);
+        assert!(!bus.oam_dma_active());
+        assert_eq!(bus.completed_oam_dma_transfers(), 0);
     }
 }

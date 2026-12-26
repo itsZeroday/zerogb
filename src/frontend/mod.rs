@@ -205,6 +205,31 @@ fn print_diagnostics(emulator: &Emulator) {
     println!("OAM:             {} / 160 nonzero", oam_used);
 
     println!("ROM Bank:        {}", bus.cartridge().selected_rom_bank());
+    println!(
+        "DMA Register:    0x{:02X}",
+        emulator.bus().read_byte(0xFF46)
+    );
 
+    println!("DMA Active:      {}", emulator.bus().oam_dma_active());
+
+    println!(
+        "DMA Transfers:   {}",
+        emulator.bus().completed_oam_dma_transfers()
+    );
+
+    let dma_page = emulator.bus().read_byte(0xFF46);
+    let dma_source = u16::from(dma_page) << 8;
+
+    let nonzero_source_bytes = (0..160u16)
+        .filter(|&offset| emulator.bus().read_byte(dma_source + offset) != 0)
+        .count();
+
+    println!(
+        "DMA Source:      0x{:04X}-0x{:04X}",
+        dma_source,
+        dma_source + 159
+    );
+
+    println!("DMA Source Data: {} / 160 nonzero", nonzero_source_bytes);
     println!("================================");
 }
