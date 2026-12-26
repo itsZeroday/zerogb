@@ -231,5 +231,22 @@ fn print_diagnostics(emulator: &Emulator) {
     );
 
     println!("DMA Source Data: {} / 160 nonzero", nonzero_source_bytes);
+
+    println!(
+        "VRAM DMA Status: 0x{:02X}",
+        emulator.bus().read_byte(0xFF55)
+    );
+
+    println!("HDMA Active:     {}", emulator.bus().hblank_dma_active());
+
+    println!(
+        "VRAM DMA Blocks: {}",
+        emulator.bus().vram_dma_transferred_blocks()
+    );
+
+    println!(
+        "VRAM DMA Bytes:  {}",
+        emulator.bus().vram_dma_transferred_blocks() * 16
+    );
     println!("================================");
 }

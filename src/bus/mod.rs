@@ -1,11 +1,14 @@
 mod oam_dma;
+mod vram_dma;
 
 use self::oam_dma::OamDma;
+use self::vram_dma::VramDma;
 use crate::cartridge::Cartridge;
 use crate::clock::{CpuSpeed, HardwareClock};
 use crate::joypad::{Buttons, Joypad};
 use crate::model::Model;
 use crate::ppu::Ppu;
+use crate::ppu::PpuMode;
 use crate::timer::Timer;
 
 const WRAM_SIZE: usize = 8 * 1024;
@@ -24,10 +27,15 @@ const KEY1_ADDRESS: u16 = 0xFF4D;
 const KEY1_SPEED_MASK: u8 = 0x80;
 const KEY1_PREPARE_MASK: u8 = 0x01;
 const KEY1_UNUSED_MASK: u8 = 0x7E;
+
 const VBK_ADDRESS: u16 = 0xFF4F;
 const VBK_UNUSED_MASK: u8 = 0xFE;
+
 const OAM_DMA_ADDRESS: u16 = 0xFF46;
 const OAM_START_ADDRESS: u16 = 0xFE00;
+
+const VRAM_DMA_BLOCK_SIZE: u16 = 16;
+const VRAM_DMA_BLOCK_DOTS: u32 = 32;
 
 /// Connects the Game Boy's hardware components.
 #[derive(Debug)]
@@ -51,6 +59,8 @@ pub struct Bus {
     timer: Timer,
     joypad: Joypad,
     oam_dma: OamDma,
+    vram_dma: VramDma,
+    vram_dma_stall_dots: u32,
 
     #[cfg(test)]
     flat_test_memory: Option<Box<[u8]>>,
@@ -86,6 +96,8 @@ impl Bus {
             timer: Timer::new(model),
             joypad: Joypad::post_boot(),
             oam_dma: OamDma::new(),
+            vram_dma: VramDma::new(),
+            vram_dma_stall_dots: 0,
 
             #[cfg(test)]
             flat_test_memory: None,
@@ -206,7 +218,7 @@ impl Bus {
     }
 
     /// Advances hardware using elapsed CPU cycles.
-    pub(crate) fn advance_cpu_cycles(&mut self, cycles: u32) {
+    pub(crate) fn advance_hardware(&mut self, cycles: u32) {
         let dots = self.clock.advance(cycles, self.cpu_speed);
 
         // Preserve independent CPU test isolation.
@@ -322,6 +334,9 @@ impl Bus {
             // OAM DMA register.
             OAM_DMA_ADDRESS => self.oam_dma.read_register(),
 
+            // CGB VRAM DMA registers.
+            0xFF51..=0xFF55 if self.cgb_features_enabled => self.vram_dma.read_register(address),
+
             // Unimplemented memory regions.
             _ => 0xFF,
         }
@@ -418,6 +433,11 @@ impl Bus {
 
             // Start an OAM DMA transfer.
             OAM_DMA_ADDRESS => self.oam_dma.start(value),
+
+            // CGB VRAM DMA registers.
+            0xFF51..=0xFF55 if self.cgb_features_enabled => {
+                self.write_vram_dma(address, value);
+            }
 
             // Ignore writes to unimplemented memory.
             _ => {}
@@ -532,6 +552,116 @@ impl Bus {
 
             self.ppu.dma_write_oam(destination, value);
         }
+    }
+
+    /// Reads a source byte for CGB VRAM DMA.
+    fn read_vram_dma_source(&self, address: u16) -> u8 {
+        match address {
+            0x0000..=0x7FFF | 0xA000..=0xDFFF => self.read_byte(address),
+
+            // Invalid source regions.
+            _ => 0xFF,
+        }
+    }
+
+    /// Transfers one sixteen-byte block into VRAM.
+    fn transfer_vram_dma_block(&mut self) {
+        let Some((source, destination)) = self.vram_dma.next_block() else {
+            return;
+        };
+
+        for offset in 0..VRAM_DMA_BLOCK_SIZE {
+            let value = self.read_vram_dma_source(source.wrapping_add(offset));
+
+            self.ppu.dma_write_vram(destination + offset, value);
+        }
+
+        self.vram_dma_stall_dots += VRAM_DMA_BLOCK_DOTS;
+    }
+
+    /// Handles writes to the CGB VRAM DMA controller.
+    fn write_vram_dma(&mut self, address: u16, value: u8) {
+        self.vram_dma
+            .write_register(address, value, self.ppu.lcd_enabled());
+
+        // General-purpose DMA transfers the entire region
+        // before the next CPU instruction can execute.
+        while self.vram_dma.general_active() {
+            self.transfer_vram_dma_block();
+        }
+    }
+
+    /// Advances pending VRAM DMA stall time.
+    ///
+    /// Returns the additional CPU T-cycles consumed.
+    fn advance_vram_dma_stall(&mut self) -> u32 {
+        let dots = std::mem::take(&mut self.vram_dma_stall_dots);
+
+        if dots == 0 {
+            return 0;
+        }
+
+        let cycles = match self.cpu_speed {
+            CpuSpeed::Normal => dots,
+            CpuSpeed::Double => dots * 2,
+        };
+
+        self.advance_hardware(cycles);
+
+        cycles
+    }
+
+    /// Advances CPU execution time and associated DMA stalls.
+    ///
+    /// Returns additional CPU T-cycles consumed by VRAM DMA.
+    pub(crate) fn advance_cpu_cycles(&mut self, cycles: u32) -> u32 {
+        // Preserve the fast path when VRAM DMA is inactive.
+        if !self.vram_dma.hblank_active() && self.vram_dma_stall_dots == 0 {
+            self.advance_hardware(cycles);
+
+            return 0;
+        }
+
+        let mut remaining = cycles;
+        let mut stalled_cycles = 0;
+
+        while remaining > 0 {
+            // Smaller timing increments are required while
+            // HDMA is waiting for a visible HBlank.
+            let chunk = if self.vram_dma.hblank_active() {
+                remaining.min(4)
+            } else {
+                remaining
+            };
+
+            let previous_mode = self.ppu.mode();
+
+            self.advance_hardware(chunk);
+
+            remaining -= chunk;
+
+            if self.vram_dma.hblank_active()
+                && self.ppu.lcd_enabled()
+                && previous_mode != PpuMode::HBlank
+                && self.ppu.mode() == PpuMode::HBlank
+            {
+                self.transfer_vram_dma_block();
+            }
+
+            stalled_cycles += self.advance_vram_dma_stall();
+        }
+
+        stalled_cycles
+    }
+
+    /// Returns whether HBlank DMA is active.
+    pub fn hblank_dma_active(&self) -> bool {
+        self.vram_dma.hblank_active()
+    }
+
+    /// Returns the number of transferred VRAM DMA blocks.
+    pub fn vram_dma_transferred_blocks(&self) -> u64 {
+        self.vram_dma.transferred_blocks()
     }
 }
 #[cfg(test)]
@@ -2054,5 +2184,206 @@ mod tests {
         assert_eq!(bus.read_byte(0xFF46), 0xC0);
         assert!(!bus.oam_dma_active());
         assert_eq!(bus.completed_oam_dma_transfers(), 0);
+    }
+
+    fn configure_vram_dma(bus: &mut Bus, source: u16, destination: u16, control: u8) {
+        let [source_high, source_low] = source.to_be_bytes();
+
+        let [destination_high, destination_low] = destination.to_be_bytes();
+
+        bus.write_byte(0xFF51, source_high);
+        bus.write_byte(0xFF52, source_low);
+        bus.write_byte(0xFF53, destination_high);
+        bus.write_byte(0xFF54, destination_low);
+        bus.write_byte(0xFF55, control);
+    }
+
+    #[test]
+    fn gdma_transfers_wram_into_vram() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0);
+
+        for offset in 0..32u16 {
+            bus.write_byte(0xC000 + offset, (offset + 1) as u8);
+        }
+
+        // Two blocks, 32 bytes.
+        configure_vram_dma(&mut bus, 0xC000, 0x8000, 0x01);
+
+        for offset in 0..32u16 {
+            assert_eq!(bus.read_byte(0x8000 + offset), (offset + 1) as u8,);
+        }
+
+        assert_eq!(bus.read_byte(0xFF55), 0xFF);
+        assert_eq!(bus.vram_dma_transferred_blocks(), 2);
+    }
+
+    #[test]
+    fn gdma_respects_selected_vram_bank() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0);
+        bus.write_byte(0xFF4F, 1);
+        bus.write_byte(0xC000, 0xAB);
+
+        configure_vram_dma(&mut bus, 0xC000, 0x8000, 0);
+
+        assert_eq!(bus.ppu().vram_bank(0).unwrap()[0], 0,);
+
+        assert_eq!(bus.ppu().vram_bank(1).unwrap()[0], 0xAB,);
+    }
+
+    #[test]
+    fn vram_dma_masks_unused_address_bits() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0);
+        bus.write_byte(0xC010, 0x42);
+
+        configure_vram_dma(&mut bus, 0xC01F, 0xE02F, 0);
+
+        assert_eq!(bus.read_byte(0x8020), 0x42);
+        assert_eq!(bus.read_byte(0x802F), 0);
+    }
+
+    #[test]
+    fn hdma_transfers_one_block_per_hblank() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        for offset in 0..32u16 {
+            bus.write_byte(0xC000 + offset, (offset + 1) as u8);
+        }
+
+        configure_vram_dma(&mut bus, 0xC000, 0x8000, 0x81);
+
+        assert!(bus.hblank_dma_active());
+
+        assert_eq!(bus.read_byte(0xFF55), 0x01);
+
+        bus.advance_cpu_cycles(248);
+
+        assert_eq!(bus.ppu().vram_bank(0).unwrap()[0], 0,);
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.ppu().vram_bank(0).unwrap()[0], 1,);
+
+        assert_eq!(bus.ppu().vram_bank(0).unwrap()[16], 0,);
+
+        assert_eq!(bus.read_byte(0xFF55), 0x00);
+
+        bus.advance_cpu_cycles(456);
+
+        assert_eq!(bus.ppu().vram_bank(0).unwrap()[16], 17,);
+
+        assert!(!bus.hblank_dma_active());
+        assert_eq!(bus.read_byte(0xFF55), 0xFF);
+    }
+
+    #[test]
+    fn cancels_active_hblank_dma() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        configure_vram_dma(&mut bus, 0xC000, 0x8000, 0x81);
+
+        bus.advance_cpu_cycles(252);
+
+        assert_eq!(bus.vram_dma_transferred_blocks(), 1);
+
+        // Cancel with one block outstanding.
+        bus.write_byte(0xFF55, 0x00);
+
+        assert!(!bus.hblank_dma_active());
+        assert_eq!(bus.read_byte(0xFF55), 0x80);
+
+        bus.advance_cpu_cycles(456);
+
+        assert_eq!(bus.vram_dma_transferred_blocks(), 1);
+    }
+
+    #[test]
+    fn gdma_stall_follows_hardware_dot_rate() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF40, 0);
+
+        configure_vram_dma(&mut bus, 0xC000, 0x8000, 0);
+
+        let initial_dots = bus.clock().total_dots();
+
+        let stalled = bus.advance_cpu_cycles(4);
+
+        assert_eq!(stalled, 32);
+
+        assert_eq!(bus.clock().total_dots() - initial_dots, 36,);
+
+        // Enter double-speed mode.
+        bus.write_byte(0xFF4D, 0x01);
+        assert!(bus.complete_stop());
+
+        configure_vram_dma(&mut bus, 0xC000, 0x8000, 0);
+
+        let initial_dots = bus.clock().total_dots();
+
+        let stalled = bus.advance_cpu_cycles(4);
+
+        assert_eq!(stalled, 64);
+
+        assert_eq!(bus.clock().total_dots() - initial_dots, 34,);
+    }
+
+    #[test]
+    fn vram_dma_is_unavailable_outside_native_cgb_mode() {
+        let cases = [(Model::Dmg, 0x00), (Model::Dmg, 0x80), (Model::Cgb, 0x00)];
+
+        for (model, cgb_flag) in cases {
+            let mut bus = create_speed_switch_test_bus(model, cgb_flag);
+
+            bus.write_byte(0xFF40, 0);
+            bus.write_byte(0xC000, 0x42);
+
+            configure_vram_dma(&mut bus, 0xC000, 0x8000, 0);
+
+            for address in 0xFF51..=0xFF55 {
+                assert_eq!(bus.read_byte(address), 0xFF);
+            }
+
+            assert_eq!(bus.read_byte(0x8000), 0);
+            assert_eq!(bus.vram_dma_transferred_blocks(), 0);
+        }
+    }
+
+    #[test]
+    fn cpu_step_accounts_for_gdma_stall_cycles() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        let mut cpu = crate::cpu::Cpu::new();
+
+        bus.write_byte(0xFF40, 0);
+
+        bus.write_byte(0xFF51, 0xC1);
+        bus.write_byte(0xFF52, 0);
+        bus.write_byte(0xFF53, 0);
+        bus.write_byte(0xFF54, 0);
+
+        bus.write_byte(0xC100, 0x42);
+
+        // LDH ($55), A
+        bus.write_byte(0xC000, 0xE0);
+        bus.write_byte(0xC001, 0x55);
+
+        cpu.registers.pc = 0xC000;
+        cpu.registers.a = 0;
+
+        let step = cpu.step_event(&mut bus).unwrap();
+
+        // 12 instruction cycles + 32 DMA stall cycles.
+        assert_eq!(step.cycles, 44);
+        assert_eq!(cpu.total_cycles(), 44);
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 44);
+
+        assert_eq!(cpu.registers.pc, 0xC002);
+        assert_eq!(bus.read_byte(0x8000), 0x42);
     }
 }

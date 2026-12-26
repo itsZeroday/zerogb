@@ -534,6 +534,11 @@ impl Ppu {
     pub(crate) fn dma_write_oam(&mut self, address: u16, value: u8) {
         self.video_memory.write_oam(address, value);
     }
+
+    /// Writes VRAM through the DMA hardware interface.
+    pub(crate) fn dma_write_vram(&mut self, address: u16, value: u8) {
+        self.video_memory.write_vram(address, value);
+    }
 }
 #[cfg(test)]
 mod tests {
