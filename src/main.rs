@@ -302,5 +302,54 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("CPU OAM Access:        {}", video_ppu.cpu_can_access_oam());
 
+    println!(
+        "Published Frames:      {}",
+        emulator.bus().ppu().published_frames()
+    );
+
+    if let Some(path) = std::env::var_os("ZEROGB_FRAMEBUFFER") {
+        let path = std::path::PathBuf::from(path);
+
+        let ppu = emulator.bus().ppu();
+
+        if ppu.published_frames() == 0 {
+            eprintln!("No framebuffer has been published yet.");
+        } else {
+            match write_framebuffer_ppm(&path, ppu) {
+                Ok(()) => {
+                    println!("Framebuffer exported: {}", path.display());
+                }
+
+                Err(error) => {
+                    eprintln!("Framebuffer export failed: {}", error);
+                }
+            }
+        }
+    }
     Ok(())
+}
+/// Exports the latest framebuffer as a binary PPM image.
+fn write_framebuffer_ppm(
+    path: impl AsRef<std::path::Path>,
+    ppu: &zerogb::ppu::Ppu,
+) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
+
+    use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
+
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+
+    write!(writer, "P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT,)?;
+
+    for &pixel in ppu.framebuffer() {
+        let red = ((pixel >> 16) & 0xFF) as u8;
+        let green = ((pixel >> 8) & 0xFF) as u8;
+        let blue = (pixel & 0xFF) as u8;
+
+        writer.write_all(&[red, green, blue])?;
+    }
+
+    writer.flush()
 }

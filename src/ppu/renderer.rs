@@ -1,5 +1,5 @@
 use super::palette::{ColorPalettes, dmg_color};
-use super::{SCREEN_WIDTH, SCREEN_HEIGHT};
+use super::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
 const TILE_SIZE: usize = 16;
 const TILE_MAP_WIDTH: usize = 32;

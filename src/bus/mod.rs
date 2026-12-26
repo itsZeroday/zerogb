@@ -134,7 +134,6 @@ impl Bus {
         self.speed_switch_armed = value & KEY1_PREPARE_MASK != 0;
     }
 
-
     /// Applies hardware side effects of entering STOP.
     ///
     /// Returns true when STOP performs a CGB speed switch

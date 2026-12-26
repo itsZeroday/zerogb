@@ -10,10 +10,7 @@ mod video_memory;
 use framebuffer::Framebuffer;
 use palette::ColorPalettes;
 use registers::LcdRegisters;
-use renderer::{
-    BackgroundRegisters,
-    render_background_scanline,
-};
+use renderer::{BackgroundRegisters, render_background_scanline};
 use timing::{PpuTiming, TimingEvent};
 use video_memory::VideoMemory;
 
@@ -25,9 +22,15 @@ pub use timing::{
 /// Native LCD display dimensions.
 pub const SCREEN_WIDTH: usize = 160;
 pub const SCREEN_HEIGHT: usize = 144;
-pub const FRAMEBUFFER_SIZE: usize =
-    SCREEN_WIDTH * SCREEN_HEIGHT;
+pub const FRAMEBUFFER_SIZE: usize = SCREEN_WIDTH * SCREEN_HEIGHT;
 
+/// Hardware events generated during PPU advancement.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PpuEvents {
+    pub vblank_entries: u32,
+    pub completed_frames: u32,
+    pub stat_interrupts: u32,
+}
 /// Coordinates LCD registers, timing, interrupts,
 /// and graphical rendering.
 #[derive(Debug)]
@@ -47,22 +50,6 @@ pub struct Ppu {
     framebuffer: Framebuffer,
 
     cgb_mode: bool,
-}
-
-/// Coordinates LCD registers, timing, interrupts,
-/// and future rendering components.
-#[derive(Debug)]
-pub struct Ppu {
-    registers: LcdRegisters,
-    timing: PpuTiming,
-
-    stat_irq_line: bool,
-
-    vblank_count: u64,
-    completed_frames: u64,
-    stat_interrupt_count: u64,
-    video_memory: VideoMemory,
-    color_palettes: ColorPalettes,
 }
 
 impl Ppu {
@@ -119,8 +106,14 @@ impl Ppu {
 
         self.registers.write_lcdc(value);
 
-        if was_enabled != self.lcd_enabled() {
+        let is_enabled = self.lcd_enabled();
+
+        if was_enabled != is_enabled {
             self.timing.reset();
+
+            if !is_enabled {
+                self.framebuffer.clear();
+            }
         }
 
         self.refresh_stat_line()
@@ -285,7 +278,8 @@ impl Ppu {
                 }
 
                 Some(TimingEvent::EnterHBlank) => {
-                    // Future scanline rendering completion.
+                    // Render the completed visible scanline.
+                    self.render_scanline();
                 }
 
                 Some(TimingEvent::NextScanline) => {
@@ -293,6 +287,9 @@ impl Ppu {
                 }
 
                 Some(TimingEvent::EnterVBlank) => {
+                    // All 144 visible scanlines have been drawn.
+                    self.framebuffer.publish();
+
                     self.vblank_count += 1;
                     events.vblank_entries += 1;
                 }
@@ -379,6 +376,63 @@ impl Ppu {
         if self.cpu_can_access_oam() {
             self.video_memory.write_oam(address, value);
         }
+    }
+
+    /// Returns the latest published framebuffer.
+    ///
+    /// Pixels use the format 0x00RRGGBB.
+    pub fn framebuffer(&self) -> &[u32] {
+        self.framebuffer.pixels()
+    }
+
+    /// Returns the number of frames published at VBlank.
+    pub fn published_frames(&self) -> u64 {
+        self.framebuffer.published_frames()
+    }
+
+    /// Returns whether CGB rendering features are enabled.
+    pub fn cgb_mode(&self) -> bool {
+        self.cgb_mode
+    }
+
+    /// Renders the current visible background scanline.
+    fn render_scanline(&mut self) {
+        let scanline = self.scanline();
+
+        if usize::from(scanline) >= SCREEN_HEIGHT {
+            return;
+        }
+
+        let registers = BackgroundRegisters {
+            lcdc: self.lcdc(),
+
+            scroll_x: self.read_register(0xFF43),
+            scroll_y: self.read_register(0xFF42),
+
+            bg_palette: self.read_register(0xFF47),
+
+            cgb_mode: self.cgb_mode,
+        };
+
+        let bank_zero = self
+            .video_memory
+            .vram_bank(0)
+            .expect("VRAM bank zero must exist");
+
+        let bank_one = self
+            .video_memory
+            .vram_bank(1)
+            .expect("VRAM bank one must exist");
+
+        let pixels = render_background_scanline(
+            bank_zero,
+            bank_one,
+            &self.color_palettes,
+            registers,
+            scanline,
+        );
+
+        self.framebuffer.write_scanline(scanline, &pixels);
     }
 }
 #[cfg(test)]
@@ -811,5 +865,148 @@ mod tests {
 
         assert!(ppu.lcd_enabled());
         assert!(ppu.stat_irq_line());
+    }
+
+    #[test]
+    fn initializes_blank_framebuffer() {
+        let ppu = Ppu::post_boot();
+
+        assert_eq!(ppu.framebuffer().len(), FRAMEBUFFER_SIZE);
+
+        assert!(ppu.framebuffer().iter().all(|&pixel| pixel == 0xFFFFFF));
+
+        assert_eq!(ppu.published_frames(), 0);
+    }
+
+    #[test]
+    fn publishes_rendered_frame_at_vblank() {
+        let mut ppu = Ppu::post_boot();
+
+        ppu.write_register(0xFF47, 0xE4);
+
+        // Fill tile zero with color index one.
+        for row in 0..8_u16 {
+            ppu.write_vram(0x8000 + row * 2, 0xFF);
+        }
+
+        let visible_dots = DOTS_PER_SCANLINE * u32::from(VISIBLE_SCANLINES);
+
+        ppu.advance(visible_dots - 1);
+
+        // The drawing buffer must not be published yet.
+        assert_eq!(ppu.published_frames(), 0);
+        assert_eq!(ppu.framebuffer()[0], 0xFFFFFF);
+
+        ppu.advance(1);
+
+        assert_eq!(ppu.published_frames(), 1);
+        assert_eq!(ppu.mode(), PpuMode::VBlank);
+
+        assert!(ppu.framebuffer().iter().all(|&pixel| pixel == 0xAAAAAA));
+
+        // VBlank entry is distinct from the end of a frame period.
+        assert_eq!(ppu.completed_frames(), 0);
+    }
+
+    #[test]
+    fn renders_scanlines_using_current_palette() {
+        let mut ppu = Ppu::post_boot();
+
+        ppu.write_register(0xFF47, 0xE4);
+
+        for row in 0..8_u16 {
+            ppu.write_vram(0x8000 + row * 2, 0xFF);
+        }
+
+        // Render the first scanline.
+        ppu.advance(OAM_SCAN_DOTS + DRAWING_DOTS);
+
+        // Change palette color one to black.
+        ppu.write_register(0xFF47, 0xFC);
+
+        let visible_dots = DOTS_PER_SCANLINE * u32::from(VISIBLE_SCANLINES);
+
+        ppu.advance(visible_dots - OAM_SCAN_DOTS - DRAWING_DOTS);
+
+        assert_eq!(ppu.published_frames(), 1);
+
+        // First scanline retains its original shade.
+        assert_eq!(ppu.framebuffer()[0], 0xAAAAAA);
+
+        // Subsequent scanlines use the new palette.
+        assert_eq!(ppu.framebuffer()[SCREEN_WIDTH], 0x000000);
+
+        assert_eq!(ppu.framebuffer()[FRAMEBUFFER_SIZE - 1], 0x000000,);
+    }
+
+    #[test]
+    fn publishes_multiple_frames_during_batched_advancement() {
+        let mut ppu = Ppu::post_boot();
+
+        let events = ppu.advance(DOTS_PER_FRAME * 2);
+
+        assert_eq!(events.vblank_entries, 2);
+        assert_eq!(events.completed_frames, 2);
+
+        assert_eq!(ppu.published_frames(), 2);
+        assert_eq!(ppu.completed_frames(), 2);
+    }
+
+    #[test]
+    fn disabling_lcd_blanks_framebuffer_but_preserves_vram() {
+        let mut ppu = Ppu::post_boot();
+
+        ppu.write_register(0xFF47, 0xE4);
+
+        ppu.write_vram(0x8000, 0xFF);
+
+        let visible_dots = DOTS_PER_SCANLINE * u32::from(VISIBLE_SCANLINES);
+
+        ppu.advance(visible_dots);
+
+        assert_eq!(ppu.framebuffer()[0], 0xAAAAAA);
+        assert_eq!(ppu.published_frames(), 1);
+
+        ppu.write_register(0xFF40, 0x00);
+
+        assert!(ppu.framebuffer().iter().all(|&pixel| pixel == 0xFFFFFF));
+
+        assert_eq!(ppu.read_vram(0x8000), 0xFF);
+
+        ppu.advance(DOTS_PER_FRAME);
+
+        assert_eq!(ppu.published_frames(), 1);
+
+        ppu.write_register(0xFF40, 0x91);
+
+        ppu.advance(visible_dots);
+
+        assert_eq!(ppu.framebuffer()[0], 0xAAAAAA);
+        assert_eq!(ppu.published_frames(), 2);
+    }
+
+    #[test]
+    fn renders_cgb_colors_into_framebuffer() {
+        let mut ppu = Ppu::post_boot_with_mode(true);
+
+        assert!(ppu.cgb_mode());
+
+        // Background palette zero, color one.
+        ppu.write_color_palette(0xFF68, 0x82);
+
+        // RGB555 pure red.
+        ppu.write_color_palette(0xFF69, 0x1F);
+        ppu.write_color_palette(0xFF69, 0x00);
+
+        // Fill tile zero with color index one.
+        for row in 0..8_u16 {
+            ppu.write_vram(0x8000 + row * 2, 0xFF);
+        }
+
+        ppu.advance(DOTS_PER_FRAME);
+
+        assert_eq!(ppu.published_frames(), 1);
+
+        assert!(ppu.framebuffer().iter().all(|&pixel| pixel == 0xFF0000));
     }
 }

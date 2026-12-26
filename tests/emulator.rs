@@ -1430,3 +1430,34 @@ fn cpu_writes_vram_banks_and_oam() {
     assert_eq!(emulator.cpu().registers.a, 0x56);
     assert_eq!(emulator.cpu().registers.pc, 0x0115);
 }
+#[test]
+fn cpu_generates_cgb_framebuffer() {
+    let mut emulator = create_cgb_speed_test_emulator(&[
+        0x3E, 0x00, // LD A, $00
+        0xE0, 0x40, // Disable LCD
+        0x3E, 0x82, // Select palette byte 2
+        0xE0, 0x68, // Write BGPI
+        0x3E, 0x1F, // Red color low byte
+        0xE0, 0x69, // Write BGPD
+        0xAF, // XOR A
+        0xE0, 0x69, // Red color high byte
+        0x21, 0x00, 0x80, // LD HL, $8000
+        0x36, 0xFF, // Write tile data
+        0x3E, 0x91, // Configure LCD
+        0xE0, 0x40, // Enable LCD
+        0x18, 0xFE, // Infinite JR loop
+    ]);
+
+    let result = emulator.run(10000);
+
+    assert_eq!(result.stop_reason, StopReason::InstructionLimit,);
+
+    let ppu = emulator.bus().ppu();
+
+    assert!(ppu.cgb_mode());
+    assert!(ppu.published_frames() > 0);
+
+    assert_eq!(ppu.framebuffer().len(), 160 * 144);
+
+    assert_eq!(ppu.framebuffer()[0], 0xFF0000);
+}

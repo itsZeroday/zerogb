@@ -1,8 +1,4 @@
-use super::{
-    FRAMEBUFFER_SIZE,
-    SCREEN_WIDTH,
-    SCREEN_HEIGHT,
-};
+use super::{FRAMEBUFFER_SIZE, SCREEN_HEIGHT, SCREEN_WIDTH};
 
 const WHITE: u32 = 0xFFFFFF;
 
@@ -18,11 +14,9 @@ impl Framebuffer {
     /// Creates two blank framebuffers.
     pub(super) fn new() -> Self {
         Self {
-            front: vec![WHITE; FRAMEBUFFER_SIZE]
-                .into_boxed_slice(),
+            front: vec![WHITE; FRAMEBUFFER_SIZE].into_boxed_slice(),
 
-            back: vec![WHITE; FRAMEBUFFER_SIZE]
-                .into_boxed_slice(),
+            back: vec![WHITE; FRAMEBUFFER_SIZE].into_boxed_slice(),
 
             published_frames: 0,
         }
@@ -39,11 +33,7 @@ impl Framebuffer {
     }
 
     /// Writes a rendered scanline into the drawing buffer.
-    pub(super) fn write_scanline(
-        &mut self,
-        scanline: u8,
-        pixels: &[u32; SCREEN_WIDTH],
-    ) {
+    pub(super) fn write_scanline(&mut self, scanline: u8, pixels: &[u32; SCREEN_WIDTH]) {
         let line = usize::from(scanline);
 
         if line >= SCREEN_HEIGHT {

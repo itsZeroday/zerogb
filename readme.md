@@ -12,3 +12,5 @@ This emulator was built with assistance through AI tooling - this was an attempt
 - Optional save data support
 - Keyboard controls
 - Debug-oriented development
+
+![alt text](image.png)
