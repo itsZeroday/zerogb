@@ -277,6 +277,15 @@ impl AudioPlayer {
             println!("Muted:          {}", queue.muted);
         }
     }
+
+    /// Discards queued audio and requires playback to rebuffer.
+    pub(super) fn clear_pending(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.samples.clear();
+
+            queue.primed = false;
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

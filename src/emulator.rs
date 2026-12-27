@@ -3,6 +3,7 @@
 use crate::StereoSample;
 use crate::bus::Bus;
 use crate::cartridge::Cartridge;
+use crate::clock::RunSpeed;
 use crate::cpu::Cpu;
 use crate::cpu::StepKind;
 use crate::cpu::error::CpuError;
@@ -146,6 +147,13 @@ impl Emulator {
     /// Appends queued stereo audio frames to an output buffer.
     pub fn drain_audio_samples(&mut self, output: &mut Vec<StereoSample>) -> usize {
         self.bus.drain_audio_samples(output)
+    }
+
+    /// Configures host emulation speed compensation.
+    ///
+    /// The frontend controls the actual execution budget.
+    pub fn set_run_speed(&mut self, speed: RunSpeed) {
+        self.bus.set_run_speed(speed);
     }
 }
 

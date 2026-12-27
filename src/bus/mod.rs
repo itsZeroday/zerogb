@@ -8,7 +8,7 @@ use self::wram::WorkRam;
 use crate::StereoSample;
 use crate::apu::Apu;
 use crate::cartridge::Cartridge;
-use crate::clock::{CpuSpeed, HardwareClock};
+use crate::clock::{CpuSpeed, HardwareClock, RtcPacer, RunSpeed};
 use crate::joypad::{Buttons, Joypad};
 use crate::model::Model;
 use crate::ppu::Ppu;
@@ -58,6 +58,7 @@ pub struct Bus {
     interrupt_flags: u8,
 
     clock: HardwareClock,
+    rtc_pacer: RtcPacer,
 
     cpu_speed: CpuSpeed,
     speed_switch_armed: bool,
@@ -100,6 +101,7 @@ impl Bus {
             interrupt_flags: 0,
 
             clock: HardwareClock::new(),
+            rtc_pacer: RtcPacer::default(),
 
             cpu_speed: CpuSpeed::Normal,
             speed_switch_armed: false,
@@ -265,8 +267,10 @@ impl Bus {
             return;
         }
 
-        // Cartridge RTC operates independently of CPU speed.
-        self.cartridge.advance_rtc(dots);
+        // Compensate the cartridge RTC for host fast-forward.
+        let rtc_dots = self.rtc_pacer.advance(dots);
+
+        self.cartridge.advance_rtc(rtc_dots);
 
         // OAM DMA operates using CPU T-cycles.
         self.advance_oam_dma(cycles);
@@ -843,6 +847,11 @@ impl Bus {
     /// Appends pending audio frames to the supplied buffer.
     pub fn drain_audio_samples(&mut self, output: &mut Vec<StereoSample>) -> usize {
         self.apu.drain_audio_samples(output)
+    }
+
+    /// Configures host speed compensation for the RTC.
+    pub(crate) fn set_run_speed(&mut self, speed: RunSpeed) {
+        self.rtc_pacer.set_speed(speed);
     }
 }
 #[cfg(test)]
@@ -3414,5 +3423,20 @@ mod tests {
         assert_eq!(normal_samples, double_samples);
 
         assert_eq!(normal.clock().total_dots(), double.clock().total_dots(),);
+    }
+
+    #[test]
+    fn host_fast_forward_preserves_hardware_clock_behavior() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.set_run_speed(RunSpeed::X4);
+
+        bus.advance_hardware(88);
+
+        assert_eq!(bus.clock().total_dots(), 88,);
+
+        assert_eq!(bus.clock().total_cpu_t_cycles(), 88,);
+
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Normal,);
     }
 }
