@@ -17,6 +17,8 @@ mod interface;
 #[cfg(feature = "desktop-ui")]
 mod display;
 
+mod diagnostics;
+
 use std::error::Error;
 use std::time::{Duration, Instant};
 use zerogb::save::SaveFile;
@@ -300,146 +302,7 @@ fn read_keyboard(window: &mut Window) -> Buttons {
 }
 /// Prints a snapshot of the current emulation state.
 fn print_diagnostics(emulator: &Emulator) {
-    let cpu = emulator.cpu();
-    let bus = emulator.bus();
-    let ppu = bus.ppu();
+    let snapshot = diagnostics::Snapshot::capture(emulator);
 
-    let lcdc = ppu.lcdc();
-
-    println!();
-    println!("================================");
-    println!("       ZeroGB Diagnostics");
-    println!("================================");
-
-    println!("CPU State:       {:?}", cpu.state());
-    println!("PC:              0x{:04X}", cpu.registers.pc);
-    println!("SP:              0x{:04X}", cpu.registers.sp);
-    println!("CPU Speed:       {:?}", bus.cpu_speed());
-    println!("CPU Cycles:      {}", cpu.total_cycles());
-    println!("Hardware Dots:   {}", bus.clock().total_dots());
-
-    println!();
-    println!("Interrupts and Input");
-    println!("--------------------------------");
-
-    println!("IE:              0x{:02X}", bus.read_byte(0xFFFF));
-    println!("IF:              0x{:02X}", bus.read_byte(0xFF0F));
-
-    println!("Pending:         0x{:02X}", bus.pending_interrupts());
-
-    println!("JOYP:            0x{:02X}", bus.read_byte(0xFF00));
-
-    println!();
-    println!("Video Hardware");
-    println!("--------------------------------");
-
-    println!("LCD Enabled:     {}", ppu.lcd_enabled());
-    println!("LCDC:            0x{:02X}", lcdc);
-    println!("STAT:            0x{:02X}", ppu.stat());
-    println!("LY:              {}", ppu.ly());
-    println!("LYC:             {}", ppu.lyc());
-    println!("PPU Mode:        {:?}", ppu.mode());
-    println!("Current Dot:     {}", ppu.dot());
-
-    println!("Published Frames: {}", ppu.published_frames());
-
-    println!("Completed Frames: {}", ppu.completed_frames());
-
-    println!("CGB Mode:        {}", ppu.cgb_mode());
-
-    println!();
-    println!("Background and Window");
-    println!("--------------------------------");
-
-    println!("SCX:             {}", bus.read_byte(0xFF43));
-    println!("SCY:             {}", bus.read_byte(0xFF42));
-    println!("WX:              {}", bus.read_byte(0xFF4B));
-    println!("WY:              {}", bus.read_byte(0xFF4A));
-
-    println!("Window Enabled:  {}", lcdc & 0x20 != 0);
-    println!("Objects Enabled: {}", lcdc & 0x02 != 0);
-
-    println!(
-        "Window Tile Map: {}",
-        if lcdc & 0x40 != 0 { "0x9C00" } else { "0x9800" }
-    );
-
-    println!(
-        "Background Map:  {}",
-        if lcdc & 0x08 != 0 { "0x9C00" } else { "0x9800" }
-    );
-
-    println!();
-    println!("Video Memory");
-    println!("--------------------------------");
-
-    for bank in 0..2 {
-        if let Some(memory) = ppu.vram_bank(bank) {
-            let used = memory.iter().filter(|&&byte| byte != 0).count();
-
-            println!(
-                "VRAM Bank {}:     {} / {} nonzero",
-                bank,
-                used,
-                memory.len()
-            );
-        }
-    }
-
-    let oam_used = ppu.oam_bytes().iter().filter(|&&byte| byte != 0).count();
-
-    println!("OAM:             {} / 160 nonzero", oam_used);
-
-    println!("ROM Bank:        {}", bus.cartridge().selected_rom_bank());
-    println!(
-        "DMA Register:    0x{:02X}",
-        emulator.bus().read_byte(0xFF46)
-    );
-
-    println!("DMA Active:      {}", emulator.bus().oam_dma_active());
-
-    println!(
-        "DMA Transfers:   {}",
-        emulator.bus().completed_oam_dma_transfers()
-    );
-
-    let dma_page = emulator.bus().read_byte(0xFF46);
-    let dma_source = u16::from(dma_page) << 8;
-
-    let nonzero_source_bytes = (0..160u16)
-        .filter(|&offset| emulator.bus().read_byte(dma_source + offset) != 0)
-        .count();
-
-    println!(
-        "DMA Source:      0x{:04X}-0x{:04X}",
-        dma_source,
-        dma_source + 159
-    );
-
-    println!("DMA Source Data: {} / 160 nonzero", nonzero_source_bytes);
-
-    println!(
-        "VRAM DMA Status: 0x{:02X}",
-        emulator.bus().read_byte(0xFF55)
-    );
-
-    println!("HDMA Active:     {}", emulator.bus().hblank_dma_active());
-
-    println!(
-        "VRAM DMA Blocks: {}",
-        emulator.bus().vram_dma_transferred_blocks()
-    );
-
-    println!(
-        "VRAM DMA Bytes:  {}",
-        emulator.bus().vram_dma_transferred_blocks() * 16
-    );
-
-    println!("WRAM Bank:       {}", emulator.bus().selected_wram_bank());
-
-    println!(
-        "SVBK Register:   0x{:02X}",
-        emulator.bus().read_byte(0xFF70)
-    );
-    println!("================================");
+    println!("{snapshot}");
 }

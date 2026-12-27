@@ -12,6 +12,7 @@ use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use zerogb::{AUDIO_BUFFER_CAPACITY, StereoSample};
 
 use super::audio::AudioPlayer;
+use super::diagnostics::{DiagnosticsWindow, Section, Snapshot};
 use super::display;
 use super::interface::{self, HelpPage, MenuAction, MenuState};
 use super::pacing::FramePacer;
@@ -75,6 +76,7 @@ struct ZeroGbApp {
     fullscreen: bool,
     show_status_bar: bool,
     pending_window_scale: Option<u8>,
+    diagnostics: DiagnosticsWindow,
 }
 
 impl ZeroGbApp {
@@ -118,6 +120,7 @@ impl ZeroGbApp {
             fullscreen: false,
             show_status_bar: true,
             pending_window_scale: None,
+            diagnostics: DiagnosticsWindow::new(),
         };
 
         if let Some(path) = initial_rom
@@ -139,6 +142,7 @@ impl ZeroGbApp {
     /// Resets host pacing after a blocking operation.
     fn reset_timing(&mut self) {
         self.pacer.reset();
+        self.diagnostics.invalidate();
 
         self.previous_time = Instant::now();
 
@@ -626,16 +630,10 @@ impl ZeroGbApp {
             }
 
             MenuAction::Diagnostics => {
-                if let Some(session) = &self.session {
-                    super::print_diagnostics(&session.emulator);
+                if self.session.is_some() {
+                    self.diagnostics.toggle();
 
-                    println!("Emulation Speed: {}x", self.current_speed().multiplier());
-
-                    println!("Selected Speed: {}x", self.fast_speed.multiplier());
-
-                    if let Some(player) = &self.audio_player {
-                        player.print_diagnostics();
-                    }
+                    ctx.request_repaint();
                 }
             }
 
@@ -774,6 +772,64 @@ impl ZeroGbApp {
 
         ctx.request_repaint();
     }
+
+    /// Collects and displays diagnostics for the active session.
+    fn draw_diagnostics(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.session.as_ref() else {
+            self.diagnostics.close();
+
+            return;
+        };
+
+        let emulator = &session.emulator;
+        let audio_player = self.audio_player.as_ref();
+
+        let current_speed = self.current_speed().multiplier();
+        let selected_speed = self.fast_speed.multiplier();
+
+        let paused = self.paused;
+        let faulted = self.faulted;
+        let fast_forward = self.fast_forward;
+
+        self.diagnostics.draw(ctx, || {
+            let mut snapshot = Snapshot::capture(emulator);
+
+            // Add frontend-specific state to the overview.
+            let overview = &mut snapshot.sections[0];
+
+            overview.row(
+                "Application State",
+                if faulted {
+                    "Faulted"
+                } else if paused {
+                    "Paused"
+                } else {
+                    "Running"
+                },
+            );
+
+            overview.row("Emulation Speed", format!("{current_speed}x"));
+
+            overview.row("Selected Speed", format!("{selected_speed}x"));
+
+            overview.row("Fast-forward", fast_forward);
+
+            // Add host audio diagnostics.
+            let audio = if let Some(player) = audio_player {
+                player.diagnostics()
+            } else {
+                let mut section = Section::new("Audio");
+
+                section.row("Playback", "Unavailable");
+
+                section
+            };
+
+            snapshot.sections.push(audio);
+
+            snapshot
+        });
+    }
 }
 
 impl eframe::App for ZeroGbApp {
@@ -864,6 +920,8 @@ impl eframe::App for ZeroGbApp {
         self.apply_window_resize(ctx);
 
         self.draw_display(ctx);
+
+        self.draw_diagnostics(ctx);
 
         interface::draw_help(ctx, &mut self.help_page);
 
