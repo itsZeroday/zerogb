@@ -5,6 +5,7 @@ mod wram;
 use self::oam_dma::OamDma;
 use self::vram_dma::VramDma;
 use self::wram::WorkRam;
+use crate::StereoSample;
 use crate::apu::Apu;
 use crate::cartridge::Cartridge;
 use crate::clock::{CpuSpeed, HardwareClock};
@@ -827,6 +828,21 @@ impl Bus {
         }
 
         Some(outgoing)
+    }
+
+    /// Enables or disables APU audio sample capture.
+    pub fn set_audio_enabled(&mut self, enabled: bool) {
+        self.apu.set_audio_enabled(enabled);
+    }
+
+    /// Returns the number of pending stereo audio frames.
+    pub fn audio_samples_available(&self) -> usize {
+        self.apu.audio_samples_available()
+    }
+
+    /// Appends pending audio frames to the supplied buffer.
+    pub fn drain_audio_samples(&mut self, output: &mut Vec<StereoSample>) -> usize {
+        self.apu.drain_audio_samples(output)
     }
 }
 #[cfg(test)]
@@ -3319,6 +3335,83 @@ mod tests {
 
         assert_eq!(normal.read_byte(0xFF77), 0xF0);
         assert_eq!(double.read_byte(0xFF77), 0xF0);
+
+        assert_eq!(normal.clock().total_dots(), double.clock().total_dots(),);
+    }
+    #[test]
+    fn exposes_queued_audio_samples_through_bus() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.set_audio_enabled(true);
+
+        // Power off the APU for predictable silent output.
+        bus.write_byte(0xFF26, 0x00);
+
+        bus.advance_hardware(88);
+
+        assert_eq!(bus.audio_samples_available(), 1);
+
+        let mut samples = vec![[1, 2]];
+
+        assert_eq!(bus.drain_audio_samples(&mut samples), 1,);
+
+        assert_eq!(samples, vec![[1, 2], [0, 0]]);
+
+        assert_eq!(bus.audio_samples_available(), 0);
+    }
+
+    #[test]
+    fn audio_sample_rate_is_independent_of_cpu_speed() {
+        let mut normal = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        let mut double = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        // Reset the APU configuration on both buses.
+        normal.write_byte(0xFF26, 0x00);
+        double.write_byte(0xFF26, 0x00);
+
+        // Enable double-speed mode.
+        double.write_byte(0xFF4D, 0x01);
+
+        assert!(double.complete_stop());
+
+        assert_eq!(double.cpu_speed(), CpuSpeed::Double);
+
+        // Configure both APUs identically.
+        for bus in [&mut normal, &mut double] {
+            bus.write_byte(0xFF26, 0x80);
+
+            bus.write_byte(0xFF24, 0x77);
+            bus.write_byte(0xFF25, 0x88);
+
+            bus.write_byte(0xFF21, 0xF0);
+            bus.write_byte(0xFF22, 0x08);
+            bus.write_byte(0xFF23, 0x80);
+
+            bus.set_audio_enabled(true);
+        }
+
+        normal.advance_hardware(84);
+        double.advance_hardware(168);
+
+        assert_eq!(normal.audio_samples_available(), 0);
+        assert_eq!(double.audio_samples_available(), 0);
+
+        normal.advance_hardware(4);
+        double.advance_hardware(8);
+
+        assert_eq!(normal.audio_samples_available(), 1);
+        assert_eq!(double.audio_samples_available(), 1);
+
+        let mut normal_samples = Vec::new();
+
+        let mut double_samples = Vec::new();
+
+        normal.drain_audio_samples(&mut normal_samples);
+
+        double.drain_audio_samples(&mut double_samples);
+
+        assert_eq!(normal_samples, double_samples);
 
         assert_eq!(normal.clock().total_dots(), double.clock().total_dots(),);
     }

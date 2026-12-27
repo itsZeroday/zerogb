@@ -12,3 +12,4 @@ pub mod ppu;
 pub mod save;
 pub mod serial;
 pub mod timer;
+pub use apu::{AUDIO_BUFFER_CAPACITY, AUDIO_SAMPLE_RATE, StereoSample};

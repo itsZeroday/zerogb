@@ -1,5 +1,6 @@
 //! Game Boy hardware coordination and execution.
 
+use crate::StereoSample;
 use crate::bus::Bus;
 use crate::cartridge::Cartridge;
 use crate::cpu::Cpu;
@@ -130,6 +131,21 @@ impl Emulator {
     /// Exchanges one bit using an external serial clock.
     pub fn clock_serial_external_bit(&mut self, incoming: bool) -> Option<bool> {
         self.bus.clock_serial_external_bit(incoming)
+    }
+
+    /// Enables or disables audio sample capture.
+    pub fn set_audio_enabled(&mut self, enabled: bool) {
+        self.bus.set_audio_enabled(enabled);
+    }
+
+    /// Returns the number of queued stereo audio frames.
+    pub fn audio_samples_available(&self) -> usize {
+        self.bus.audio_samples_available()
+    }
+
+    /// Appends queued stereo audio frames to an output buffer.
+    pub fn drain_audio_samples(&mut self, output: &mut Vec<StereoSample>) -> usize {
+        self.bus.drain_audio_samples(output)
     }
 }
 

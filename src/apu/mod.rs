@@ -1,11 +1,13 @@
 //! Game Boy Audio Processing Unit.
 mod envelope;
+mod mixer;
 mod noise;
 mod pulse;
 mod sweep;
 mod wave;
 
 use crate::model::Model;
+use mixer::{AudioOutput, mix};
 use noise::Noise;
 use pulse::Pulse;
 use sweep::Sweep;
@@ -49,6 +51,8 @@ const WRITE_MASKS: [u8; REGISTER_COUNT] = [
 
 const MAX_LENGTHS: [u16; 4] = [64, 64, 256, 64];
 
+pub use mixer::{AUDIO_BUFFER_CAPACITY, AUDIO_SAMPLE_RATE, StereoSample};
+
 /// Emulates the Game Boy sound hardware.
 #[derive(Debug)]
 pub(crate) struct Apu {
@@ -66,6 +70,7 @@ pub(crate) struct Apu {
     model: Model,
     wave: Wave,
     noise: Noise,
+    audio: AudioOutput,
 }
 
 impl Apu {
@@ -96,6 +101,7 @@ impl Apu {
             sweep: Sweep::default(),
             wave: Wave::default(),
             noise: Noise::default(),
+            audio: AudioOutput::new(model),
 
             model,
         }
@@ -400,8 +406,31 @@ impl Apu {
         low | (high << 8)
     }
 
-    /// Advances waveform generators using hardware dots.
-    pub(crate) fn advance(&mut self, dots: u32) {
+    /// Advances the APU and generates audio samples
+    /// at their scheduled hardware times.
+    pub(crate) fn advance(&mut self, mut dots: u32) {
+        // Preserve the fast path for headless emulation.
+        if !self.audio.enabled() {
+            self.advance_channels(dots);
+
+            return;
+        }
+
+        while dots > 0 {
+            let chunk = dots.min(self.audio.dots_until_sample());
+
+            self.advance_channels(chunk);
+
+            dots -= chunk;
+
+            if self.audio.advance_clock(chunk) {
+                self.capture_audio_sample();
+            }
+        }
+    }
+
+    /// Advances the four waveform generators.
+    fn advance_channels(&mut self, dots: u32) {
         if !self.powered {
             return;
         }
@@ -420,9 +449,37 @@ impl Apu {
             self.wave.advance(dots, frequency, &self.wave_ram);
         }
 
+        // Advance the noise channel while active.
         if self.active_channels & 0x08 != 0 {
             self.noise.advance(dots, self.registers[0x12]);
         }
+    }
+
+    /// Captures the current mixed stereo output.
+    fn capture_audio_sample(&mut self) {
+        let digital = [
+            self.pulse_output(0),
+            self.pulse_output(1),
+            self.wave_output(),
+            self.noise_output(),
+        ];
+
+        let dacs_enabled = [
+            self.powered && self.dac_enabled(0),
+            self.powered && self.dac_enabled(1),
+            self.powered && self.dac_enabled(2),
+            self.powered && self.dac_enabled(3),
+        ];
+
+        let nr50 = self.registers[0x14];
+
+        let nr51 = self.registers[0x15];
+
+        let stereo = mix(digital, dacs_enabled, nr50, nr51);
+
+        let any_dac_enabled = dacs_enabled.into_iter().any(|enabled| enabled);
+
+        self.audio.capture(stereo, any_dac_enabled);
     }
 
     /// Triggers a sound channel.
@@ -503,9 +560,6 @@ impl Apu {
         self.wave.output(volume_code)
     }
 
-    /// Returns the CGB PCM34 digital output register.
-    ///
-    /// Bits 0-3 contain channel 3.
     /// Returns the current Channel 4 digital output.
     fn noise_output(&self) -> u8 {
         if self.active_channels & 0x08 == 0 {
@@ -515,9 +569,27 @@ impl Apu {
         self.noise.output()
     }
 
-    /// Returns the packed digital output of Channels 3 and 4.
+    /// Returns the CGB PCM34 digital output register.
+    ///
+    /// Bits 0-3 contain channel 3.
+    /// Bits 4-7 contain channel 4.
     pub(crate) fn pcm34(&self) -> u8 {
         self.wave_output() | (self.noise_output() << 4)
+    }
+
+    /// Enables or disables audio sample capture.
+    pub(crate) fn set_audio_enabled(&mut self, enabled: bool) {
+        self.audio.set_enabled(enabled);
+    }
+
+    /// Returns the number of pending stereo audio frames.
+    pub(crate) fn audio_samples_available(&self) -> usize {
+        self.audio.available()
+    }
+
+    /// Appends pending stereo audio frames to an output buffer.
+    pub(crate) fn drain_audio_samples(&mut self, output: &mut Vec<StereoSample>) -> usize {
+        self.audio.drain_into(output)
     }
 }
 #[cfg(test)]
@@ -1226,5 +1298,142 @@ mod tests {
         apu.advance(56);
 
         assert_eq!(apu.pcm34() >> 4, 15);
+    }
+    #[test]
+    fn audio_capture_is_disabled_by_default() {
+        let mut apu = Apu::post_boot(Model::Cgb);
+
+        apu.advance(1000);
+
+        assert_eq!(apu.audio_samples_available(), 0);
+
+        apu.set_audio_enabled(true);
+
+        // The first sample requires 88 dots.
+        apu.advance(87);
+
+        assert_eq!(apu.audio_samples_available(), 0);
+
+        apu.advance(1);
+
+        assert_eq!(apu.audio_samples_available(), 1);
+    }
+
+    #[test]
+    fn powered_off_apu_generates_silent_audio() {
+        let mut apu = Apu::post_boot(Model::Cgb);
+
+        apu.set_audio_enabled(true);
+
+        apu.write_register(0xFF26, 0x00);
+
+        apu.advance(1000);
+
+        let mut samples = Vec::new();
+
+        apu.drain_audio_samples(&mut samples);
+
+        assert_eq!(samples.len(), 11);
+
+        assert!(samples.iter().all(|sample| *sample == [0, 0]));
+
+        assert_eq!(apu.audio_samples_available(), 0);
+    }
+
+    #[test]
+    fn captures_wave_audio_in_selected_stereo_output() {
+        let mut apu = Apu::post_boot(Model::Cgb);
+
+        apu.set_audio_enabled(true);
+
+        // Fill the wave table with maximum digital samples.
+        for address in 0xFF30..=0xFF3F {
+            apu.write_register(address, 0xFF);
+        }
+
+        // Maximum master volume on both sides.
+        apu.write_register(0xFF24, 0x77);
+
+        // Route only Channel 3 to the left output.
+        apu.write_register(0xFF25, 0x40);
+
+        // Configure and trigger Channel 3.
+        apu.write_register(0xFF1A, 0x80);
+        apu.write_register(0xFF1C, 0x20);
+        apu.write_register(0xFF1D, 0xFF);
+        apu.write_register(0xFF1E, 0x87);
+
+        apu.advance(88);
+
+        let mut samples = Vec::new();
+
+        apu.drain_audio_samples(&mut samples);
+
+        assert_eq!(samples.len(), 1);
+
+        assert_eq!(samples[0], [-8192, 0]);
+    }
+
+    #[test]
+    fn batched_audio_capture_is_deterministic() {
+        let mut batched = Apu::post_boot(Model::Cgb);
+
+        let mut individual = Apu::post_boot(Model::Cgb);
+
+        for apu in [&mut batched, &mut individual] {
+            apu.set_audio_enabled(true);
+
+            apu.write_register(0xFF24, 0x77);
+
+            // Route only Channel 4 to both sides.
+            apu.write_register(0xFF25, 0x88);
+
+            apu.write_register(0xFF21, 0xF0);
+            apu.write_register(0xFF22, 0x08);
+            apu.write_register(0xFF23, 0x80);
+        }
+
+        batched.advance(8192);
+
+        for _ in 0..8192 {
+            individual.advance(1);
+        }
+
+        let mut batched_samples = Vec::new();
+
+        let mut individual_samples = Vec::new();
+
+        batched.drain_audio_samples(&mut batched_samples);
+
+        individual.drain_audio_samples(&mut individual_samples);
+
+        assert_eq!(batched_samples.len(), 93);
+
+        assert_eq!(batched_samples, individual_samples);
+    }
+
+    #[test]
+    fn disabling_audio_capture_clears_pending_samples() {
+        let mut apu = Apu::post_boot(Model::Cgb);
+
+        apu.set_audio_enabled(true);
+
+        apu.advance(1000);
+
+        assert_eq!(apu.audio_samples_available(), 11);
+
+        apu.set_audio_enabled(false);
+
+        assert_eq!(apu.audio_samples_available(), 0);
+
+        apu.advance(1000);
+
+        assert_eq!(apu.audio_samples_available(), 0);
+
+        apu.set_audio_enabled(true);
+
+        apu.advance(88);
+
+        assert_eq!(apu.audio_samples_available(), 1);
     }
 }
