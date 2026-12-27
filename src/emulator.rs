@@ -111,6 +111,11 @@ impl Emulator {
     pub fn flush_save(&mut self, save_file: &SaveFile) -> std::io::Result<bool> {
         save_file.flush(self.bus.cartridge_mut())
     }
+
+    /// Persists the cartridge's real-time clock.
+    pub fn flush_rtc(&self, save_file: &SaveFile) -> std::io::Result<bool> {
+        save_file.flush_rtc(self.bus.cartridge())
+    }
 }
 
 #[cfg(test)]

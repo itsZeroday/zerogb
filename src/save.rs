@@ -4,10 +4,14 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cartridge::Cartridge;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+const RTC_MAGIC: &[u8; 8] = b"ZGBRTC01";
+const RTC_FILE_SIZE: usize = 33;
 
 /// Manages a raw cartridge RAM save file.
 #[derive(Debug)]
@@ -52,9 +56,12 @@ impl SaveFile {
         &self.path
     }
 
+    /// Returns the RTC companion file's location.
+    pub fn rtc_path(&self) -> PathBuf {
+        self.path.with_extension("rtc")
+    }
+
     /// Loads an existing save into a cartridge.
-    ///
-    /// Returns false if no save exists.
     pub fn load(&self, cartridge: &mut Cartridge) -> io::Result<bool> {
         if cartridge.battery_ram().is_none() {
             return Ok(false);
@@ -73,6 +80,63 @@ impl SaveFile {
         cartridge
             .restore_battery_ram(&data)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        Ok(true)
+    }
+
+    /// Loads persistent RTC state and advances offline time.
+    pub fn load_rtc(&self, cartridge: &mut Cartridge) -> io::Result<bool> {
+        if !cartridge.has_rtc() {
+            return Ok(false);
+        }
+
+        self.load_rtc_at(cartridge, unix_timestamp_ms()?)
+    }
+
+    /// Loads RTC state using an explicit timestamp.
+    fn load_rtc_at(&self, cartridge: &mut Cartridge, now: u64) -> io::Result<bool> {
+        if !cartridge.has_rtc() {
+            return Ok(false);
+        }
+
+        let data = match fs::read(self.rtc_path()) {
+            Ok(data) => data,
+
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+
+            Err(error) => return Err(error),
+        };
+
+        if data.len() != RTC_FILE_SIZE || &data[..8] != RTC_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid or unsupported RTC file format",
+            ));
+        }
+
+        let fingerprint = u64::from_le_bytes(data[8..16].try_into().unwrap());
+
+        if fingerprint != rom_fingerprint(cartridge.rom()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RTC file belongs to a different ROM",
+            ));
+        }
+
+        let saved_at = u64::from_le_bytes(data[16..24].try_into().unwrap());
+
+        let snapshot: [u8; 9] = data[24..33].try_into().unwrap();
+
+        let elapsed_ms = now.saturating_sub(saved_at);
+
+        if !cartridge.restore_rtc_snapshot(&snapshot, elapsed_ms) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid RTC register state",
+            ));
+        }
 
         Ok(true)
     }
@@ -96,6 +160,46 @@ impl SaveFile {
 
         Ok(true)
     }
+
+    /// Persists the cartridge's real-time clock.
+    ///
+    /// Returns false when the cartridge has no RTC.
+    pub fn flush_rtc(&self, cartridge: &Cartridge) -> io::Result<bool> {
+        if !cartridge.has_rtc() {
+            return Ok(false);
+        }
+
+        self.flush_rtc_at(cartridge, unix_timestamp_ms()?)
+    }
+
+    /// Writes RTC state using an explicit timestamp.
+    fn flush_rtc_at(&self, cartridge: &Cartridge, now: u64) -> io::Result<bool> {
+        let Some(snapshot) = cartridge.rtc_snapshot() else {
+            return Ok(false);
+        };
+
+        let fingerprint = rom_fingerprint(cartridge.rom());
+
+        let mut data = [0; RTC_FILE_SIZE];
+
+        data[..8].copy_from_slice(RTC_MAGIC);
+        data[8..16].copy_from_slice(&fingerprint.to_le_bytes());
+        data[16..24].copy_from_slice(&now.to_le_bytes());
+        data[24..33].copy_from_slice(&snapshot);
+
+        write_atomic(&self.rtc_path(), &data)?;
+
+        Ok(true)
+    }
+}
+
+/// Returns the current Unix timestamp in milliseconds.
+fn unix_timestamp_ms() -> io::Result<u64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+
+    u64::try_from(elapsed.as_millis()).map_err(io::Error::other)
 }
 
 /// Calculates a deterministic FNV-1a fingerprint.
@@ -331,5 +435,175 @@ mod tests {
         assert_ne!(save_a.path(), save_b.path());
 
         assert_eq!(save_a.path().extension().unwrap(), "sav");
+    }
+
+    fn create_rtc_cartridge(rtc_only: bool) -> Cartridge {
+        let mut rom = create_test_cartridge().rom().to_vec();
+
+        if rtc_only {
+            rom[0x0147] = 0x0F;
+            rom[0x0149] = 0x00;
+        } else {
+            rom[0x0147] = 0x10;
+        }
+
+        let mut checksum = 0u8;
+
+        for &byte in &rom[0x0134..=0x014C] {
+            checksum = checksum.wrapping_sub(byte).wrapping_sub(1);
+        }
+
+        rom[0x014D] = checksum;
+
+        Cartridge::new(rom).unwrap()
+    }
+
+    #[test]
+    fn rtc_restores_elapsed_offline_time() {
+        let directory = TestDirectory::new();
+
+        let save = SaveFile::new(directory.path.join("test.sav")).unwrap();
+
+        let mut cartridge = create_rtc_cartridge(false);
+
+        cartridge.write_byte(0x0000, 0x0A);
+        cartridge.write_byte(0x4000, 0x08);
+        cartridge.write_byte(0xA000, 42);
+
+        // Advance half an emulated second.
+        cartridge.advance_rtc(2_097_152);
+
+        assert!(save.flush_rtc_at(&cartridge, 1000).unwrap());
+
+        assert_eq!(fs::metadata(save.rtc_path()).unwrap().len(), 33);
+
+        let mut restored = create_rtc_cartridge(false);
+
+        // Simulate 2.5 seconds of offline time.
+        assert!(save.load_rtc_at(&mut restored, 3500).unwrap());
+
+        restored.write_byte(0x0000, 0x0A);
+        restored.write_byte(0x4000, 0x08);
+
+        restored.write_byte(0x6000, 0);
+        restored.write_byte(0x6000, 1);
+
+        // 42 seconds + 0.5 saved + 2.5 offline.
+        assert_eq!(restored.read_byte(0xA000), 45);
+    }
+    #[test]
+    fn rtc_preserves_halted_clock_across_sessions() {
+        let directory = TestDirectory::new();
+
+        let save = SaveFile::new(directory.path.join("test.sav")).unwrap();
+
+        let mut cartridge = create_rtc_cartridge(false);
+
+        cartridge.write_byte(0x0000, 0x0A);
+
+        // Set seconds.
+        cartridge.write_byte(0x4000, 0x08);
+        cartridge.write_byte(0xA000, 42);
+
+        // Halt the RTC.
+        cartridge.write_byte(0x4000, 0x0C);
+        cartridge.write_byte(0xA000, 0x40);
+
+        assert!(save.flush_rtc_at(&cartridge, 1000).unwrap());
+
+        let mut restored = create_rtc_cartridge(false);
+
+        // Reopen one hour later.
+        assert!(save.load_rtc_at(&mut restored, 3_601_000).unwrap());
+
+        restored.write_byte(0x0000, 0x0A);
+
+        restored.write_byte(0x6000, 0);
+        restored.write_byte(0x6000, 1);
+
+        restored.write_byte(0x4000, 0x08);
+        assert_eq!(restored.read_byte(0xA000), 42);
+
+        restored.write_byte(0x4000, 0x0C);
+        assert_eq!(restored.read_byte(0xA000), 0x40);
+    }
+    #[test]
+    fn rtc_does_not_reverse_when_host_clock_changes() {
+        let directory = TestDirectory::new();
+
+        let save = SaveFile::new(directory.path.join("test.sav")).unwrap();
+
+        let mut cartridge = create_rtc_cartridge(false);
+
+        cartridge.advance_rtc(4_194_304 * 10);
+
+        assert!(save.flush_rtc_at(&cartridge, 10000).unwrap());
+
+        let mut restored = create_rtc_cartridge(false);
+
+        // The host clock was moved backwards.
+        assert!(save.load_rtc_at(&mut restored, 5000).unwrap());
+
+        assert_eq!(restored.rtc_snapshot(), cartridge.rtc_snapshot());
+    }
+    #[test]
+    fn rejects_invalid_rtc_file_without_modifying_clock() {
+        let directory = TestDirectory::new();
+
+        let save = SaveFile::new(directory.path.join("test.sav")).unwrap();
+
+        let invalid = vec![0xFF; 10];
+
+        fs::write(save.rtc_path(), &invalid).unwrap();
+
+        let mut cartridge = create_rtc_cartridge(false);
+
+        let original = cartridge.rtc_snapshot();
+
+        let error = save.load_rtc_at(&mut cartridge, 1000).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        assert_eq!(cartridge.rtc_snapshot(), original);
+
+        assert_eq!(fs::read(save.rtc_path()).unwrap(), invalid);
+    }
+    #[test]
+    fn rejects_rtc_file_from_different_rom() {
+        let directory = TestDirectory::new();
+
+        let save = SaveFile::new(directory.path.join("test.sav")).unwrap();
+
+        let cartridge = create_rtc_cartridge(false);
+
+        assert!(save.flush_rtc_at(&cartridge, 1000).unwrap());
+
+        let mut different_rom = cartridge.rom().to_vec();
+
+        different_rom[0x0200] = 0x42;
+
+        let mut other = Cartridge::new(different_rom).unwrap();
+
+        let error = save.load_rtc_at(&mut other, 2000).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    #[test]
+    fn persists_rtc_without_creating_sram_file() {
+        let directory = TestDirectory::new();
+
+        let save = SaveFile::new(directory.path.join("test.sav")).unwrap();
+
+        let mut cartridge = create_rtc_cartridge(true);
+
+        assert!(cartridge.has_rtc());
+        assert!(cartridge.battery_ram().is_none());
+
+        assert!(!save.flush(&mut cartridge).unwrap());
+
+        assert!(save.flush_rtc_at(&cartridge, 1000).unwrap());
+
+        assert!(!save.path().exists());
+        assert!(save.rtc_path().exists());
     }
 }

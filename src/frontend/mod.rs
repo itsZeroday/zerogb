@@ -78,7 +78,7 @@ pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), 
             pacer.consume(advanced);
         }
 
-        // Periodically persist modified cartridge RAM.
+        // Periodically persist cartridge RAM and RTC state.
         if last_save_check.elapsed() >= SAVE_INTERVAL {
             last_save_check = Instant::now();
 
@@ -95,6 +95,11 @@ pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), 
                     Err(error) => {
                         eprintln!("Automatic save failed: {error}");
                     }
+                }
+
+                // Persist the RTC independently of SRAM.
+                if let Err(error) = emulator.flush_rtc(save_file) {
+                    eprintln!("Automatic RTC save failed: {error}");
                 }
             }
         }

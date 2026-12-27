@@ -178,6 +178,81 @@ impl Rtc {
         self.minutes = ((remaining % 3600) / 60) as u8;
         self.seconds = (remaining % 60) as u8;
     }
+
+    /// Captures the live clock state for persistent storage.
+    pub(super) fn snapshot(&self) -> [u8; 9] {
+        let mut data = [0; 9];
+
+        data[0] = self.seconds;
+        data[1] = self.minutes;
+        data[2] = self.hours;
+        data[3] = self.days as u8;
+        data[4] = self.day_high();
+
+        data[5..9].copy_from_slice(&self.subsecond_dots.to_le_bytes());
+
+        data
+    }
+
+    /// Advances the RTC using elapsed real-world milliseconds.
+    fn advance_elapsed(&mut self, milliseconds: u64) {
+        if self.halted || milliseconds == 0 {
+            return;
+        }
+
+        let elapsed_dots = u128::from(milliseconds) * u128::from(DOTS_PER_SECOND) / 1000;
+
+        let total = u128::from(self.subsecond_dots) + elapsed_dots;
+
+        let dots_per_second = u128::from(DOTS_PER_SECOND);
+
+        self.subsecond_dots = (total % dots_per_second) as u32;
+
+        self.advance_seconds((total / dots_per_second) as u64);
+    }
+
+    /// Restores a persistent RTC snapshot.
+    ///
+    /// Returns false if the snapshot contains invalid data.
+    pub(super) fn restore_snapshot(&mut self, data: &[u8; 9], elapsed_ms: u64) -> bool {
+        let subsecond_dots = u32::from_le_bytes([data[5], data[6], data[7], data[8]]);
+
+        // Validate all state before modifying the clock.
+        if data[0] > 0x3F
+            || data[1] > 0x3F
+            || data[2] > 0x1F
+            || data[4] & !DAY_HIGH_MASK != 0
+            || u64::from(subsecond_dots) >= DOTS_PER_SECOND
+        {
+            return false;
+        }
+
+        self.seconds = data[0];
+        self.minutes = data[1];
+        self.hours = data[2];
+
+        self.days = u16::from(data[3]) | (u16::from(data[4] & 1) << 8);
+
+        self.halted = data[4] & HALT_MASK != 0;
+        self.carry = data[4] & CARRY_MASK != 0;
+
+        self.subsecond_dots = subsecond_dots;
+
+        self.advance_elapsed(elapsed_ms);
+
+        // Initialize a fresh latch state after power-on.
+        self.latched = [
+            self.seconds,
+            self.minutes,
+            self.hours,
+            self.days as u8,
+            self.day_high(),
+        ];
+
+        self.previous_latch = 0xFF;
+
+        true
+    }
     /// Advances the RTC by one second.
     fn tick_second(&mut self) {
         if self.seconds != 59 {

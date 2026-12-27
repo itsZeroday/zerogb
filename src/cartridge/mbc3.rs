@@ -41,6 +41,23 @@ impl Mbc3 {
         }
     }
 
+    /// Returns whether this controller contains RTC hardware.
+    pub(super) fn has_rtc(&self) -> bool {
+        self.rtc.is_some()
+    }
+
+    /// Captures the RTC state if clock hardware is present.
+    pub(super) fn rtc_snapshot(&self) -> Option<[u8; 9]> {
+        self.rtc.as_ref().map(Rtc::snapshot)
+    }
+
+    /// Restores the RTC from persistent storage.
+    pub(super) fn restore_rtc_snapshot(&mut self, data: &[u8; 9], elapsed_ms: u64) -> bool {
+        self.rtc
+            .as_mut()
+            .is_some_and(|rtc| rtc.restore_snapshot(data, elapsed_ms))
+    }
+
     /// Reads a byte from the cartridge address space.
     pub(super) fn read_byte(&self, rom: &[u8], address: u16) -> u8 {
         match address {

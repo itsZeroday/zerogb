@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             let mut cartridge = cartridge;
 
-            let save_file = if cartridge.battery_ram().is_some() {
+            let save_file = if cartridge.battery_ram().is_some() || cartridge.has_rtc() {
                 let save = match env::var_os("ZEROGB_SAVE_PATH") {
                     Some(path) => SaveFile::new(PathBuf::from(path))?,
 
@@ -81,24 +81,47 @@ fn main() -> Result<(), Box<dyn Error>> {
                 };
 
                 // Prevent accidentally using the ROM itself
-                // as the save destination.
+                // as a persistent storage destination.
+                let rom_target = fs::canonicalize(rom_path)?;
+
                 if let Ok(existing_path) = fs::canonicalize(save.path())
-                    && existing_path == fs::canonicalize(rom_path)?
+                    && existing_path == rom_target
                 {
                     return Err("Save path cannot be the ROM path".into());
                 }
 
-                println!("Save File:     {}", save.path().display());
+                if cartridge.has_rtc()
+                    && let Ok(existing_path) = fs::canonicalize(save.rtc_path())
+                    && existing_path == rom_target
+                {
+                    return Err("RTC path cannot be the ROM path".into());
+                }
 
-                if save.load(&mut cartridge)? {
-                    println!("Save Status:   Loaded");
-                } else {
-                    println!("Save Status:   No existing save");
+                // Load battery-backed cartridge RAM.
+                if cartridge.battery_ram().is_some() {
+                    println!("Save File:     {}", save.path().display());
+
+                    if save.load(&mut cartridge)? {
+                        println!("Save Status:   Loaded");
+                    } else {
+                        println!("Save Status:   No existing save");
+                    }
+                }
+
+                // Load the cartridge's persistent clock.
+                if cartridge.has_rtc() {
+                    println!("RTC File:      {}", save.rtc_path().display());
+
+                    if save.load_rtc(&mut cartridge)? {
+                        println!("RTC Status:    Loaded");
+                    } else {
+                        println!("RTC Status:    New clock");
+                    }
                 }
 
                 Some(save)
             } else {
-                println!("Save Status:   No battery-backed RAM");
+                println!("Save Status:   No persistent cartridge storage");
 
                 None
             };
@@ -107,11 +130,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             frontend::run(&mut emulator, save_file.as_ref())?;
 
-            // Persist any remaining changes on normal shutdown.
-            if let Some(save) = save_file.as_ref()
-                && emulator.flush_save(save)?
-            {
-                println!("Game saved on shutdown: {}", save.path().display());
+            // Persist remaining cartridge state on normal shutdown.
+            if let Some(save) = save_file.as_ref() {
+                if emulator.flush_save(save)? {
+                    println!("Game saved on shutdown: {}", save.path().display());
+                }
+
+                if emulator.flush_rtc(save)? {
+                    println!("RTC saved on shutdown: {}", save.rtc_path().display());
+                }
             }
 
             return Ok(());

@@ -259,6 +259,23 @@ impl Cartridge {
         }
     }
 
+    /// Returns whether the cartridge contains RTC hardware.
+    pub fn has_rtc(&self) -> bool {
+        self.mbc3.as_ref().is_some_and(Mbc3::has_rtc)
+    }
+
+    /// Captures the persistent RTC state.
+    pub(crate) fn rtc_snapshot(&self) -> Option<[u8; 9]> {
+        self.mbc3.as_ref().and_then(Mbc3::rtc_snapshot)
+    }
+
+    /// Restores persistent RTC state.
+    pub(crate) fn restore_rtc_snapshot(&mut self, data: &[u8; 9], elapsed_ms: u64) -> bool {
+        self.mbc3
+            .as_mut()
+            .is_some_and(|controller| controller.restore_rtc_snapshot(data, elapsed_ms))
+    }
+
     /// Reads a byte from the cartridge address space.
     pub fn read_byte(&self, address: u16) -> u8 {
         if let Some(controller) = &self.mbc3 {
