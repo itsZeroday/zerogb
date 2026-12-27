@@ -39,7 +39,7 @@ impl Emulator {
 
         Self {
             cpu: Cpu::post_boot(model, checksum),
-            bus: Bus::new(cartridge),
+            bus: Bus::with_model(cartridge, model),
             model,
         }
     }

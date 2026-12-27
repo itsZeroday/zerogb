@@ -1,5 +1,6 @@
 //! ZeroGB Game Boy and Game Boy Color emulator core.
 
+pub mod apu;
 pub mod bus;
 pub mod cartridge;
 pub mod clock;

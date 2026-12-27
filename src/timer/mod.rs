@@ -1,5 +1,6 @@
 //! Game Boy divider and programmable hardware timer.
 
+use crate::clock::CpuSpeed;
 use crate::model::Model;
 
 /// TAC programmable timer enable bit.
@@ -55,6 +56,35 @@ impl Timer {
     /// Returns the complete internal divider.
     pub fn divider(&self) -> u16 {
         self.divider
+    }
+
+    /// Returns the CPU-cycle period of the APU divider.
+    fn apu_divider_period(speed: CpuSpeed) -> u32 {
+        match speed {
+            CpuSpeed::Normal => 8_192,
+            CpuSpeed::Double => 16_384,
+        }
+    }
+
+    /// Returns the currently selected APU divider signal.
+    pub(crate) fn apu_divider_signal(&self, speed: CpuSpeed) -> bool {
+        let mask = Self::apu_divider_period(speed) / 2;
+
+        u32::from(self.divider) & mask != 0
+    }
+
+    /// Calculates how many APU falling edges would occur
+    /// during the specified CPU-cycle advancement.
+    ///
+    /// This does not modify the timer.
+    pub(crate) fn apu_falling_edges(&self, cycles: u32, speed: CpuSpeed) -> u32 {
+        let period = Self::apu_divider_period(speed);
+
+        let phase = u32::from(self.divider) % period;
+
+        let elapsed = u64::from(phase) + u64::from(cycles);
+
+        (elapsed / u64::from(period)) as u32
     }
 
     /// Returns the programmable timer counter.
@@ -281,6 +311,12 @@ impl Timer {
         }
 
         interrupts
+    }
+    /// Returns the CPU cycles until the next APU falling edge.
+    pub(crate) fn cycles_until_apu_edge(&self, speed: CpuSpeed) -> u32 {
+        let period = Self::apu_divider_period(speed);
+
+        period - (u32::from(self.divider) % period)
     }
 }
 #[cfg(test)]
@@ -575,5 +611,46 @@ mod tests {
         assert_eq!(timer.divider(), 16);
         assert_eq!(timer.tima(), 0);
         assert_eq!(timer.pending_reload_cycles(), Some(4));
+    }
+
+    #[test]
+    fn apu_divider_supports_both_cpu_speeds() {
+        let mut timer = Timer::new(Model::Cgb);
+
+        assert_eq!(timer.apu_falling_edges(8191, CpuSpeed::Normal), 0);
+
+        assert_eq!(timer.apu_falling_edges(8192, CpuSpeed::Normal), 1);
+
+        assert_eq!(timer.apu_falling_edges(16383, CpuSpeed::Double), 0);
+
+        assert_eq!(timer.apu_falling_edges(16384, CpuSpeed::Double), 1);
+
+        timer.advance(4096);
+
+        assert!(timer.apu_divider_signal(CpuSpeed::Normal));
+        assert!(!timer.apu_divider_signal(CpuSpeed::Double));
+
+        timer.advance(4096);
+
+        assert!(!timer.apu_divider_signal(CpuSpeed::Normal));
+        assert!(timer.apu_divider_signal(CpuSpeed::Double));
+    }
+
+    #[test]
+    fn apu_divider_counts_edges_across_wraparound() {
+        let mut timer = Timer::new(Model::Cgb);
+
+        timer.advance(65_532);
+
+        assert_eq!(timer.divider(), 65_532);
+
+        assert_eq!(timer.apu_falling_edges(3, CpuSpeed::Normal), 0);
+
+        assert_eq!(timer.apu_falling_edges(4, CpuSpeed::Normal), 1);
+
+        assert_eq!(timer.apu_falling_edges(8196, CpuSpeed::Normal), 2);
+
+        // Edge prediction does not modify the timer.
+        assert_eq!(timer.divider(), 65_532);
     }
 }

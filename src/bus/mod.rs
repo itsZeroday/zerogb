@@ -5,6 +5,7 @@ mod wram;
 use self::oam_dma::OamDma;
 use self::vram_dma::VramDma;
 use self::wram::WorkRam;
+use crate::apu::Apu;
 use crate::cartridge::Cartridge;
 use crate::clock::{CpuSpeed, HardwareClock};
 use crate::joypad::{Buttons, Joypad};
@@ -66,6 +67,7 @@ pub struct Bus {
     timer: Timer,
     joypad: Joypad,
     serial: Serial,
+    apu: Apu,
     oam_dma: OamDma,
     vram_dma: VramDma,
     vram_dma_stall_dots: u32,
@@ -110,7 +112,7 @@ impl Bus {
             vram_dma: VramDma::new(),
             vram_dma_stall_dots: 0,
             serial: Serial::new(cgb_features_enabled),
-
+            apu: Apu::post_boot(model),
             serial_capture: None,
             serial_capture_dropped: 0,
 
@@ -233,7 +235,27 @@ impl Bus {
     }
 
     /// Advances hardware using elapsed CPU cycles.
-    pub(crate) fn advance_hardware(&mut self, cycles: u32) {
+    pub(crate) fn advance_hardware(&mut self, mut cycles: u32) {
+        // Preserve independent CPU test isolation.
+        #[cfg(test)]
+        if self.flat_test_memory.is_some() {
+            self.advance_hardware_chunk(cycles);
+            return;
+        }
+
+        while cycles > 0 {
+            let until_edge = self.timer.cycles_until_apu_edge(self.cpu_speed);
+
+            let chunk = cycles.min(until_edge);
+
+            self.advance_hardware_chunk(chunk);
+
+            cycles -= chunk;
+        }
+    }
+
+    /// Advances hardware without crossing an APU edge.
+    fn advance_hardware_chunk(&mut self, cycles: u32) {
         let dots = self.clock.advance(cycles, self.cpu_speed);
 
         // Preserve independent CPU test isolation.
@@ -253,8 +275,19 @@ impl Bus {
             self.complete_serial_transfer(outgoing);
         }
 
+        // APU waveform generators use hardware dots.
+        self.apu.advance(dots);
+
+        // Determine APU divider edges before advancing time.
+        let apu_edges = self.timer.apu_falling_edges(cycles, self.cpu_speed);
+
         // The timer operates using CPU T-cycles.
         let timer_interrupts = self.timer.advance(cycles);
+
+        // Clock the APU for every divider falling edge.
+        for _ in 0..apu_edges {
+            self.apu.clock_frame_sequencer();
+        }
 
         // The PPU operates using hardware dots.
         let ppu_events = self.ppu.advance(dots);
@@ -366,6 +399,15 @@ impl Bus {
             // CGB work RAM bank selection.
             SVBK_ADDRESS if self.cgb_features_enabled => self.wram.read_bank_register(),
 
+            // Audio processing unit registers.
+            0xFF10..=0xFF3F => self.apu.read_register(address),
+
+            // CGB digital audio output for channels 1 and 2.
+            0xFF76 if self.cgb_features_enabled => self.apu.pulse_pcm(),
+
+            // CGB digital audio output for channels 3 and 4.
+            0xFF77 if self.cgb_features_enabled => self.apu.pcm34(),
+
             // Unimplemented memory regions.
             _ => 0xFF,
         }
@@ -429,7 +471,17 @@ impl Bus {
 
             // Hardware timer registers.
             0xFF04..=0xFF07 => {
+                let previous_apu_signal = self.timer.apu_divider_signal(self.cpu_speed);
+
                 self.timer.write_register(address, value);
+
+                // Resetting DIV can produce an APU falling edge.
+                if address == 0xFF04
+                    && previous_apu_signal
+                    && !self.timer.apu_divider_signal(self.cpu_speed)
+                {
+                    self.apu.clock_frame_sequencer();
+                }
             }
 
             // Interrupt flags.
@@ -476,6 +528,11 @@ impl Bus {
             // CGB work RAM bank selection.
             SVBK_ADDRESS if self.cgb_features_enabled => {
                 self.wram.select_bank(value);
+            }
+
+            // Audio processing unit registers.
+            0xFF10..=0xFF3F => {
+                self.apu.write_register(address, value);
             }
 
             // Ignore writes to unimplemented memory.
@@ -2899,5 +2956,370 @@ mod tests {
 
         // Additional pulses must not transfer more data.
         assert_eq!(bus.clock_serial_external_bit(true), None);
+    }
+
+    #[test]
+    fn routes_apu_registers() {
+        let mut bus = create_test_bus();
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        // Disable and re-enable the APU.
+        bus.write_byte(0xFF26, 0);
+        assert_eq!(bus.read_byte(0xFF26), 0x70);
+
+        bus.write_byte(0xFF26, 0x80);
+        assert_eq!(bus.read_byte(0xFF26), 0xF0);
+
+        // Configure master volume and stereo routing.
+        bus.write_byte(0xFF24, 0x77);
+        bus.write_byte(0xFF25, 0xFF);
+
+        assert_eq!(bus.read_byte(0xFF24), 0x77);
+        assert_eq!(bus.read_byte(0xFF25), 0xFF);
+
+        // Enable and trigger channel 1.
+        bus.write_byte(0xFF12, 0xF0);
+        bus.write_byte(0xFF14, 0x80);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+    }
+
+    #[test]
+    fn routes_apu_wave_ram() {
+        let mut bus = create_test_bus();
+
+        for offset in 0..16u16 {
+            bus.write_byte(0xFF30 + offset, offset as u8);
+        }
+
+        bus.write_byte(0xFF26, 0);
+
+        for offset in 0..16u16 {
+            assert_eq!(bus.read_byte(0xFF30 + offset), offset as u8);
+        }
+    }
+
+    #[test]
+    fn apu_length_follows_normal_speed_divider() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF26, 0);
+        bus.write_byte(0xFF26, 0x80);
+
+        // Two length counter ticks.
+        bus.write_byte(0xFF11, 62);
+        bus.write_byte(0xFF12, 0xF0);
+        bus.write_byte(0xFF14, 0xC0);
+
+        bus.advance_hardware(8191);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        // Step 0.
+        bus.advance_hardware(1);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        // Advance to immediately before step 2.
+        bus.advance_hardware(16_383);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        bus.advance_hardware(1);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF0);
+    }
+
+    #[test]
+    fn apu_length_follows_double_speed_divider() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF4D, 0x01);
+
+        assert!(bus.complete_stop());
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Double);
+
+        bus.write_byte(0xFF26, 0);
+        bus.write_byte(0xFF26, 0x80);
+
+        bus.write_byte(0xFF11, 63);
+        bus.write_byte(0xFF12, 0xF0);
+        bus.write_byte(0xFF14, 0xC0);
+
+        bus.advance_hardware(16_383);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        bus.advance_hardware(1);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF0);
+
+        // The elapsed real hardware time is unchanged.
+        assert_eq!(bus.clock().total_dots(), 8192);
+    }
+
+    #[test]
+    fn div_reset_can_clock_apu_length() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF26, 0);
+        bus.write_byte(0xFF26, 0x80);
+
+        bus.write_byte(0xFF11, 63);
+        bus.write_byte(0xFF12, 0xF0);
+        bus.write_byte(0xFF14, 0xC0);
+
+        // Divider bit 12 is still low.
+        bus.advance_hardware(4095);
+
+        bus.write_byte(0xFF04, 0);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        // Divider bit 12 is now high.
+        bus.advance_hardware(4096);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        // Other timer register writes must not clock APU.
+        bus.write_byte(0xFF05, 0);
+        bus.write_byte(0xFF06, 0);
+        bus.write_byte(0xFF07, 0);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        // Resetting DIV produces a falling edge.
+        bus.write_byte(0xFF04, 0);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF0);
+    }
+
+    #[test]
+    fn apu_handles_multiple_divider_edges() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF26, 0);
+        bus.write_byte(0xFF26, 0x80);
+
+        // Five length counter ticks.
+        bus.write_byte(0xFF11, 59);
+        bus.write_byte(0xFF12, 0xF0);
+        bus.write_byte(0xFF14, 0xC0);
+
+        // Eight frame sequencer steps, including four
+        // length clocks and full divider wraparound.
+        bus.advance_hardware(65_536);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        // Step 0 of the next frame sequencer cycle.
+        bus.advance_hardware(8192);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF0);
+    }
+
+    #[test]
+    fn speed_switch_can_clock_apu_length() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF26, 0);
+        bus.write_byte(0xFF26, 0x80);
+
+        bus.write_byte(0xFF11, 63);
+        bus.write_byte(0xFF12, 0xF0);
+        bus.write_byte(0xFF14, 0xC0);
+
+        // Normal-speed APU divider signal becomes high.
+        bus.advance_hardware(4096);
+
+        assert_eq!(bus.read_byte(0xFF26), 0xF1);
+
+        bus.write_byte(0xFF4D, 0x01);
+
+        assert!(bus.complete_stop());
+
+        // Resetting the divider clocks the final length
+        // tick before the CPU speed changes.
+        assert_eq!(bus.read_byte(0xFF26), 0xF0);
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Double);
+    }
+
+    #[test]
+    fn cgb_exposes_read_only_pcm12() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF26, 0);
+        bus.write_byte(0xFF26, 0x80);
+
+        bus.write_byte(0xFF16, 0x80);
+        bus.write_byte(0xFF17, 0xA0);
+        bus.write_byte(0xFF18, 0xFF);
+        bus.write_byte(0xFF19, 0x87);
+
+        assert_eq!(bus.read_byte(0xFF76), 0);
+
+        bus.advance_hardware(20);
+
+        assert_eq!(bus.read_byte(0xFF76), 0xA0);
+
+        bus.write_byte(0xFF76, 0xFF);
+
+        assert_eq!(bus.read_byte(0xFF76), 0xA0);
+    }
+
+    #[test]
+    fn dmg_cannot_access_pcm12() {
+        let bus = create_speed_switch_test_bus(Model::Dmg, 0x00);
+
+        assert_eq!(bus.read_byte(0xFF76), 0xFF);
+    }
+
+    #[test]
+    fn pulse_pitch_is_independent_of_cpu_speed() {
+        let mut normal = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        let mut double = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        double.write_byte(0xFF4D, 1);
+
+        assert!(double.complete_stop());
+
+        for bus in [&mut normal, &mut double] {
+            bus.write_byte(0xFF26, 0);
+            bus.write_byte(0xFF26, 0x80);
+
+            bus.write_byte(0xFF16, 0x80);
+            bus.write_byte(0xFF17, 0xA0);
+            bus.write_byte(0xFF18, 0xFF);
+            bus.write_byte(0xFF19, 0x87);
+        }
+
+        normal.advance_hardware(19);
+        double.advance_hardware(38);
+
+        assert_eq!(normal.read_byte(0xFF76), 0);
+        assert_eq!(double.read_byte(0xFF76), 0);
+
+        normal.advance_hardware(1);
+        double.advance_hardware(2);
+
+        assert_eq!(normal.read_byte(0xFF76), 0xA0);
+        assert_eq!(double.read_byte(0xFF76), 0xA0);
+
+        assert_eq!(normal.clock().total_dots(), double.clock().total_dots());
+    }
+
+    #[test]
+    fn cgb_exposes_read_only_pcm34() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF30, 0xAB);
+
+        bus.write_byte(0xFF1A, 0x80);
+        bus.write_byte(0xFF1C, 0x20);
+        bus.write_byte(0xFF1D, 0xFF);
+        bus.write_byte(0xFF1E, 0x87);
+
+        bus.advance_hardware(2);
+
+        assert_eq!(bus.read_byte(0xFF77), 0x0B);
+
+        // PCM34 is read-only.
+        bus.write_byte(0xFF77, 0xFF);
+
+        assert_eq!(bus.read_byte(0xFF77), 0x0B);
+
+        let dmg = create_speed_switch_test_bus(Model::Dmg, 0x00);
+
+        assert_eq!(dmg.read_byte(0xFF77), 0xFF);
+    }
+
+    #[test]
+    fn wave_pitch_is_independent_of_cpu_speed() {
+        let mut normal = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        let mut double = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        double.write_byte(0xFF4D, 1);
+
+        assert!(double.complete_stop());
+
+        for bus in [&mut normal, &mut double] {
+            bus.write_byte(0xFF30, 0xAB);
+
+            bus.write_byte(0xFF1A, 0x80);
+            bus.write_byte(0xFF1C, 0x20);
+            bus.write_byte(0xFF1D, 0xFF);
+            bus.write_byte(0xFF1E, 0x87);
+        }
+
+        normal.advance_hardware(1);
+        double.advance_hardware(2);
+
+        assert_eq!(normal.read_byte(0xFF77), 0);
+        assert_eq!(double.read_byte(0xFF77), 0);
+
+        normal.advance_hardware(1);
+        double.advance_hardware(2);
+
+        assert_eq!(normal.read_byte(0xFF77), 0x0B);
+        assert_eq!(double.read_byte(0xFF77), 0x0B);
+
+        assert_eq!(normal.clock().total_dots(), double.clock().total_dots());
+    }
+
+    #[test]
+    fn cgb_exposes_noise_pcm_output() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF21, 0xF0);
+        bus.write_byte(0xFF22, 0x08);
+        bus.write_byte(0xFF23, 0x80);
+
+        assert_eq!(bus.read_byte(0xFF77), 0x00);
+
+        bus.advance_hardware(56);
+
+        assert_eq!(bus.read_byte(0xFF77), 0xF0);
+
+        // PCM34 is read-only.
+        bus.write_byte(0xFF77, 0x42);
+
+        assert_eq!(bus.read_byte(0xFF77), 0xF0);
+    }
+
+    #[test]
+    fn noise_frequency_is_independent_of_cpu_speed() {
+        let mut normal = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        let mut double = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        // Switch the second bus to double speed.
+        double.write_byte(0xFF4D, 0x01);
+
+        assert!(double.complete_stop());
+
+        assert_eq!(double.cpu_speed(), CpuSpeed::Double);
+
+        for bus in [&mut normal, &mut double] {
+            bus.write_byte(0xFF21, 0xF0);
+            bus.write_byte(0xFF22, 0x08);
+            bus.write_byte(0xFF23, 0x80);
+        }
+
+        normal.advance_hardware(55);
+        double.advance_hardware(110);
+
+        assert_eq!(normal.read_byte(0xFF77), 0x00);
+        assert_eq!(double.read_byte(0xFF77), 0x00);
+
+        normal.advance_hardware(1);
+        double.advance_hardware(2);
+
+        assert_eq!(normal.read_byte(0xFF77), 0xF0);
+        assert_eq!(double.read_byte(0xFF77), 0xF0);
+
+        assert_eq!(normal.clock().total_dots(), double.clock().total_dots(),);
     }
 }
