@@ -308,6 +308,16 @@ impl AudioPlayer {
             queue.primed = false;
         }
     }
+
+    /// Applies persistent frontend audio preferences.
+    #[cfg(feature = "desktop-ui")]
+    pub(super) fn apply_preferences(&self, volume: u8, muted: bool) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.volume = volume.min(100);
+
+            queue.muted = muted;
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

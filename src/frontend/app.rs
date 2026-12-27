@@ -24,23 +24,24 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Launches the graphical desktop application.
 pub fn run_ui(initial_rom: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let configuration = match config::load_or_create() {
+    let (config_path, configuration) = match config::load_or_create() {
         Ok((path, configuration)) => {
             println!("Configuration: {}", path.display());
 
-            configuration
+            (Some(path), configuration)
         }
 
         Err(error) => {
             eprintln!("Configuration unavailable: {error}");
 
-            eprintln!("Using default application settings.");
+            eprintln!("Using defaults with configuration writes disabled.");
 
-            config::Config::default()
+            (None, config::Config::default())
         }
     };
 
     let display_settings = configuration.display;
+    let configuration_store = config::ConfigStore::new(config_path, configuration);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(display_settings.window_size)
@@ -55,7 +56,13 @@ pub fn run_ui(initial_rom: Option<&Path>) -> Result<(), Box<dyn Error>> {
     eframe::run_native(
         "ZeroGB",
         options,
-        Box::new(move |cc| Ok(Box::new(ZeroGbApp::new(cc, initial_rom, display_settings)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ZeroGbApp::new(
+                cc,
+                initial_rom,
+                configuration_store,
+            )))
+        }),
     )?;
 
     Ok(())
@@ -98,14 +105,24 @@ struct ZeroGbApp {
     diagnostics: DiagnosticsWindow,
     window_title_path: Option<PathBuf>,
     performance: PerformanceMonitor,
+
+    configuration: config::ConfigStore,
+
+    audio_settings: config::AudioSettings,
 }
 
 impl ZeroGbApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         initial_rom: Option<&Path>,
-        display_settings: config::DisplaySettings,
+        configuration: config::ConfigStore,
     ) -> Self {
+        let display_settings = configuration.current().display;
+
+        let audio_settings = configuration.current().audio;
+
+        let fast_speed = configuration.current().emulation.run_speed();
+        let recent_roms = config::normalize_recent_roms(&configuration.current().recent_roms);
         interface::apply_theme(&cc.egui_ctx);
 
         let image = egui::ColorImage::filled([SCREEN_WIDTH, SCREEN_HEIGHT], egui::Color32::BLACK);
@@ -126,7 +143,7 @@ impl ZeroGbApp {
             audio_samples: Vec::with_capacity(AUDIO_BUFFER_CAPACITY),
 
             fast_forward: false,
-            fast_speed: RunSpeed::X4,
+            fast_speed,
             paused: false,
 
             save_directory: std::env::var_os("ZEROGB_SAVE_DIR")
@@ -138,7 +155,7 @@ impl ZeroGbApp {
 
             error_message: None,
             faulted: false,
-            recent_roms: Vec::new(),
+            recent_roms,
             help_page: None,
 
             integer_scaling: display_settings.integer_scaling,
@@ -148,6 +165,10 @@ impl ZeroGbApp {
             diagnostics: DiagnosticsWindow::new(),
             window_title_path: None,
             performance: PerformanceMonitor::new(),
+
+            configuration,
+
+            audio_settings,
         };
 
         if let Some(path) = initial_rom
@@ -248,6 +269,8 @@ impl ZeroGbApp {
         if self.audio_player.is_none() {
             match AudioPlayer::new() {
                 Ok(player) => {
+                    player.apply_preferences(self.audio_settings.volume, self.audio_settings.muted);
+
                     self.audio_player = Some(player);
                 }
 
@@ -267,7 +290,9 @@ impl ZeroGbApp {
 
         self.error_message = None;
 
-        interface::remember_recent(&mut self.recent_roms, path);
+        let recent_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+
+        interface::remember_recent(&mut self.recent_roms, &recent_path);
 
         self.reset_timing();
 
@@ -686,21 +711,27 @@ impl ZeroGbApp {
             }
 
             MenuAction::ToggleMute => {
-                if let Some(player) = &self.audio_player {
-                    player.toggle_mute();
-                }
+                self.audio_settings.muted = !self.audio_settings.muted;
+
+                self.apply_audio_preferences();
+
+                println!("Audio Muted: {}", self.audio_settings.muted);
             }
 
             MenuAction::VolumeDown => {
-                if let Some(player) = &self.audio_player {
-                    player.adjust_volume(-1);
-                }
+                self.audio_settings.volume = self.audio_settings.volume.saturating_sub(1);
+
+                self.apply_audio_preferences();
+
+                println!("Audio Volume: {}%", self.audio_settings.volume);
             }
 
             MenuAction::VolumeUp => {
-                if let Some(player) = &self.audio_player {
-                    player.adjust_volume(1);
-                }
+                self.audio_settings.volume = self.audio_settings.volume.saturating_add(1).min(100);
+
+                self.apply_audio_preferences();
+
+                println!("Audio Volume: {}%", self.audio_settings.volume);
             }
 
             MenuAction::Diagnostics => {
@@ -740,6 +771,12 @@ impl ZeroGbApp {
                 println!("Status bar: {}", self.show_status_bar);
 
                 ctx.request_repaint();
+            }
+
+            MenuAction::ClearRecentRoms => {
+                self.recent_roms.clear();
+
+                println!("Recent ROM history cleared");
             }
         }
     }
@@ -927,6 +964,67 @@ impl ZeroGbApp {
             bus.ppu().completed_frames(),
         );
     }
+    /// Synchronizes audio playback with application preferences.
+    fn apply_audio_preferences(&self) {
+        if let Some(player) = &self.audio_player {
+            player.apply_preferences(self.audio_settings.volume, self.audio_settings.muted);
+        }
+    }
+    /// Captures persistent application preferences.
+    fn capture_configuration(&mut self, ctx: &egui::Context) {
+        let mut configuration = self.configuration.current().clone();
+
+        configuration.display.integer_scaling = self.integer_scaling;
+
+        configuration.display.show_status_bar = self.show_status_bar;
+
+        configuration.emulation.fast_forward_speed = self.fast_speed.multiplier();
+
+        configuration.audio = self.audio_settings;
+        configuration.recent_roms = config::normalize_recent_roms(&self.recent_roms);
+
+        // Preserve the normal window size rather than
+        // fullscreen, maximized or minimized dimensions.
+        let normal_window = ctx.input(|input| {
+            let viewport = input.viewport();
+
+            viewport.fullscreen != Some(true)
+                && viewport.maximized != Some(true)
+                && viewport.minimized != Some(true)
+        });
+
+        if normal_window && !self.fullscreen {
+            let size = ctx.viewport_rect().size();
+
+            configuration.display.remember_window_size([size.x, size.y]);
+        }
+
+        self.configuration.observe(configuration, Instant::now());
+    }
+    /// Persists modified configuration after changes settle.
+    fn update_configuration(&mut self, ctx: &egui::Context) {
+        self.capture_configuration(ctx);
+
+        if let Err(error) = self.configuration.flush_if_due(Instant::now()) {
+            self.report_error(format!(
+                "Configuration save failed: {error}. \
+                Further configuration writes are disabled \
+                for this session."
+            ));
+        }
+
+        // Ensure deferred saves also complete when the
+        // application is idle or emulation is paused.
+        if self.configuration.has_pending() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+    /// Performs a best-effort configuration write.
+    fn flush_configuration(&mut self) {
+        if let Err(error) = self.configuration.flush() {
+            eprintln!("Configuration save failed: {error}");
+        }
+    }
 }
 
 impl eframe::App for ZeroGbApp {
@@ -936,10 +1034,14 @@ impl eframe::App for ZeroGbApp {
         if let Some(fullscreen) = ctx.input(|input| input.viewport().fullscreen) {
             self.fullscreen = fullscreen;
         }
-        // Protect unsaved cartridge state during shutdown.
         if ctx.input(|input| input.viewport().close_requested()) {
+            self.capture_configuration(ctx);
+
             match self.close_rom() {
-                Ok(()) => return,
+                Ok(()) => {
+                    self.flush_configuration();
+                    return;
+                }
 
                 Err(error) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1026,6 +1128,7 @@ impl eframe::App for ZeroGbApp {
         interface::draw_help(ctx, &mut self.help_page);
 
         self.update_window_title(ctx);
+        self.update_configuration(ctx);
 
         if self.session.is_some() && !self.paused && !self.faulted {
             ctx.request_repaint();

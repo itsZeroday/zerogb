@@ -34,6 +34,7 @@ pub(super) enum MenuAction {
     ToggleIntegerScaling,
     ToggleFullscreen,
     ToggleStatusBar,
+    ClearRecentRoms,
 }
 
 /// Available application help windows.
@@ -117,7 +118,18 @@ pub(super) fn draw_menu_bar(ctx: &egui::Context, state: &MenuState<'_>) -> Optio
                             {
                                 action = Some(MenuAction::OpenRecent(path.clone()));
 
-                                ui.close();
+                                ui.separator();
+
+                                if ui
+                                    .add_enabled(
+                                        !state.recent_roms.is_empty(),
+                                        egui::Button::new("Clear History"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(MenuAction::ClearRecentRoms);
+                                    ui.close();
+                                }
                             }
                         }
                     });
