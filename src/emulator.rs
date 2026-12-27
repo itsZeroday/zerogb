@@ -116,6 +116,21 @@ impl Emulator {
     pub fn flush_rtc(&self, save_file: &SaveFile) -> std::io::Result<bool> {
         save_file.flush_rtc(self.bus.cartridge())
     }
+
+    /// Enables or disables serial diagnostic output capture.
+    pub fn set_serial_capture(&mut self, enabled: bool) {
+        self.bus.set_serial_capture(enabled);
+    }
+
+    /// Takes captured serial diagnostic output.
+    pub fn take_serial_output(&mut self) -> (Vec<u8>, u64) {
+        self.bus.take_serial_output()
+    }
+
+    /// Exchanges one bit using an external serial clock.
+    pub fn clock_serial_external_bit(&mut self, incoming: bool) -> Option<bool> {
+        self.bus.clock_serial_external_bit(incoming)
+    }
 }
 
 #[cfg(test)]
@@ -391,5 +406,40 @@ mod tests {
         assert_eq!(emulator.step(), Ok(4));
 
         assert_eq!(emulator.bus().clock().total_dots(), initial_dots + 4);
+    }
+
+    #[test]
+    fn cpu_transmits_serial_diagnostic_output() {
+        let program = [
+            // LD A, 'A'
+            0x3E, 0x41, // LDH (0xFF01), A
+            0xE0, 0x01, // LD A, 0x81
+            0x3E, 0x81, // LDH (0xFF02), A
+            0xE0, 0x02,
+            // Wait for the transfer to complete.
+            // LDH A, (0xFF02)
+            0xF0, 0x02, // BIT 7, A
+            0xCB, 0x7F, // JR NZ, -6
+            0x20, 0xFA, // Remain in a stable infinite loop.
+            // JR -2
+            0x18, 0xFE,
+        ];
+
+        let mut emulator = create_test_emulator(&program);
+
+        emulator.set_serial_capture(true);
+
+        emulator.run(500);
+
+        let (output, dropped) = emulator.take_serial_output();
+
+        assert_eq!(output, b"A");
+        assert_eq!(dropped, 0);
+
+        assert_eq!(emulator.bus().read_byte(0xFF01), 0xFF);
+
+        assert_eq!(emulator.bus().read_byte(0xFF02) & 0x80, 0);
+
+        assert_eq!(emulator.bus().read_byte(0xFF0F) & 0x08, 0x08);
     }
 }

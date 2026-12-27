@@ -128,6 +128,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             let mut emulator = Emulator::new(cartridge, Model::Cgb);
 
+            // Optionally capture serial diagnostic output.
+            let capture_serial = env::var("ZEROGB_SERIAL").is_ok_and(|value| value == "1");
+
+            emulator.set_serial_capture(capture_serial);
+
             frontend::run(&mut emulator, save_file.as_ref())?;
 
             // Persist remaining cartridge state on normal shutdown.
@@ -194,7 +199,46 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("--------------------------------");
     println!("CPU Step Limit: {}", instruction_limit);
 
+    // Enable optional serial diagnostic capture.
+    let capture_serial = env::var("ZEROGB_SERIAL").is_ok_and(|value| value == "1");
+
+    emulator.set_serial_capture(capture_serial);
+
     let result = emulator.run(instruction_limit);
+
+    if capture_serial {
+        let (output, dropped) = emulator.take_serial_output();
+
+        println!();
+        println!("Serial Output");
+        println!("--------------------------------");
+
+        if output.is_empty() {
+            println!("No completed serial transfers.");
+        } else {
+            // Display printable text without allowing raw
+            // control bytes to affect the host terminal.
+            let text: String = output
+                .iter()
+                .map(|&byte| match byte {
+                    b'\n' => '\n',
+                    b'\t' => '\t',
+                    b'\r' => '\r',
+                    0x20..=0x7E => char::from(byte),
+                    _ => '.',
+                })
+                .collect();
+
+            println!("{}", text);
+            println!("Captured bytes: {}", output.len());
+        }
+
+        if dropped > 0 {
+            println!("Discarded bytes: {}", dropped);
+        }
+
+        println!("--------------------------------");
+    }
 
     match &result.stop_reason {
         StopReason::InstructionLimit => {

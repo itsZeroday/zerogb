@@ -11,6 +11,7 @@ use crate::joypad::{Buttons, Joypad};
 use crate::model::Model;
 use crate::ppu::Ppu;
 use crate::ppu::PpuMode;
+use crate::serial::Serial;
 use crate::timer::Timer;
 
 const HRAM_SIZE: usize = 0x7F;
@@ -40,6 +41,9 @@ const OAM_START_ADDRESS: u16 = 0xFE00;
 const VRAM_DMA_BLOCK_SIZE: u16 = 16;
 const VRAM_DMA_BLOCK_DOTS: u32 = 32;
 
+const SERIAL_INTERRUPT_MASK: u8 = 0x08;
+const SERIAL_CAPTURE_LIMIT: usize = 64 * 1024;
+
 /// Connects the Game Boy's hardware components.
 #[derive(Debug)]
 pub struct Bus {
@@ -61,9 +65,13 @@ pub struct Bus {
     ppu: Ppu,
     timer: Timer,
     joypad: Joypad,
+    serial: Serial,
     oam_dma: OamDma,
     vram_dma: VramDma,
     vram_dma_stall_dots: u32,
+
+    serial_capture: Option<Vec<u8>>,
+    serial_capture_dropped: u64,
 
     #[cfg(test)]
     flat_test_memory: Option<Box<[u8]>>,
@@ -101,6 +109,10 @@ impl Bus {
             oam_dma: OamDma::new(),
             vram_dma: VramDma::new(),
             vram_dma_stall_dots: 0,
+            serial: Serial::new(cgb_features_enabled),
+
+            serial_capture: None,
+            serial_capture_dropped: 0,
 
             #[cfg(test)]
             flat_test_memory: None,
@@ -236,6 +248,11 @@ impl Bus {
         // OAM DMA operates using CPU T-cycles.
         self.advance_oam_dma(cycles);
 
+        // Serial communication operates using CPU T-cycles.
+        if let Some(outgoing) = self.serial.advance(cycles) {
+            self.complete_serial_transfer(outgoing);
+        }
+
         // The timer operates using CPU T-cycles.
         let timer_interrupts = self.timer.advance(cycles);
 
@@ -313,6 +330,9 @@ impl Bus {
 
             // Joypad input register.
             JOYP_ADDRESS => self.joypad.read(),
+
+            // Serial communication registers.
+            0xFF01..=0xFF02 => self.serial.read_register(address),
 
             // Hardware timer registers.
             0xFF04..=0xFF07 => self.timer.read_register(address),
@@ -400,6 +420,11 @@ impl Bus {
                 if self.joypad.write(value) {
                     self.request_interrupt(JOYPAD_INTERRUPT_MASK);
                 }
+            }
+
+            // Serial communication registers.
+            0xFF01..=0xFF02 => {
+                self.serial.write_register(address, value);
             }
 
             // Hardware timer registers.
@@ -686,6 +711,65 @@ impl Bus {
     /// Returns the currently selected physical WRAM bank.
     pub fn selected_wram_bank(&self) -> u8 {
         self.wram.selected_bank()
+    }
+
+    /// Handles a completed serial transfer.
+    fn complete_serial_transfer(&mut self, outgoing: u8) {
+        self.request_interrupt(SERIAL_INTERRUPT_MASK);
+
+        if let Some(buffer) = &mut self.serial_capture {
+            if buffer.len() < SERIAL_CAPTURE_LIMIT {
+                buffer.push(outgoing);
+            } else {
+                self.serial_capture_dropped = self.serial_capture_dropped.saturating_add(1);
+            }
+        }
+    }
+
+    /// Enables or disables serial output capture.
+    ///
+    /// Disabling capture discards any buffered output.
+    pub fn set_serial_capture(&mut self, enabled: bool) {
+        if enabled {
+            self.serial_capture.get_or_insert_with(Vec::new);
+        } else {
+            self.serial_capture = None;
+            self.serial_capture_dropped = 0;
+        }
+    }
+
+    /// Takes captured serial bytes and the number of bytes
+    /// discarded because the capture buffer was full.
+    pub fn take_serial_output(&mut self) -> (Vec<u8>, u64) {
+        let output = self
+            .serial_capture
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+
+        let dropped = std::mem::take(&mut self.serial_capture_dropped);
+
+        (output, dropped)
+    }
+
+    /// Exchanges one bit using an external serial clock.
+    ///
+    /// Returns the outgoing bit, or None when the serial
+    /// controller is not waiting for an external clock.
+    pub fn clock_serial_external_bit(&mut self, incoming: bool) -> Option<bool> {
+        // Preserve isolated CPU test behavior.
+        #[cfg(test)]
+        if self.flat_test_memory.is_some() {
+            return None;
+        }
+
+        let (outgoing, completed) = self.serial.clock_external_bit(incoming)?;
+
+        if let Some(byte) = completed {
+            self.complete_serial_transfer(byte);
+        }
+
+        Some(outgoing)
     }
 }
 #[cfg(test)]
@@ -2655,5 +2739,165 @@ mod tests {
         bus.write_byte(0x6000, 1);
 
         assert_eq!(bus.read_byte(0xA000), 2);
+    }
+
+    #[test]
+    fn serial_requests_interrupt_on_transfer_completion() {
+        let mut bus = create_test_bus();
+
+        bus.write_byte(0xFF01, 0x41);
+        bus.write_byte(0xFF02, 0x81);
+
+        bus.advance_cpu_cycles(4092);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x08, 0);
+        assert_ne!(bus.read_byte(0xFF02) & 0x80, 0);
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.read_byte(0xFF01), 0xFF);
+        assert_eq!(bus.read_byte(0xFF02) & 0x80, 0);
+        assert_eq!(bus.read_byte(0xFF0F) & 0x08, 0x08);
+
+        // The interrupt is requested even when IE is disabled.
+        assert_eq!(bus.pending_interrupts(), 0);
+
+        bus.write_byte(0xFFFF, 0x08);
+
+        assert_eq!(bus.pending_interrupts(), 0x08);
+
+        bus.acknowledge_interrupt(0x08);
+
+        bus.advance_cpu_cycles(4096);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x08, 0);
+    }
+
+    #[test]
+    fn cgb_supports_fast_serial_transfers() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF01, 0x42);
+        bus.write_byte(0xFF02, 0x83);
+
+        bus.advance_cpu_cycles(124);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x08, 0);
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x08, 0x08);
+        assert_eq!(bus.read_byte(0xFF01), 0xFF);
+    }
+
+    #[test]
+    fn serial_clock_scales_with_cpu_speed() {
+        let mut bus = create_speed_switch_test_bus(Model::Cgb, 0xC0);
+
+        bus.write_byte(0xFF4D, 0x01);
+
+        assert!(bus.complete_stop());
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Double);
+
+        let initial_dots = bus.clock().total_dots();
+
+        bus.write_byte(0xFF01, 0x42);
+        bus.write_byte(0xFF02, 0x81);
+
+        bus.advance_cpu_cycles(4096);
+
+        assert_eq!(bus.read_byte(0xFF0F) & 0x08, 0x08);
+        assert_eq!(bus.read_byte(0xFF01), 0xFF);
+
+        // The same number of CPU cycles now represents
+        // half as many hardware dots.
+        assert_eq!(bus.clock().total_dots() - initial_dots, 2048);
+    }
+
+    #[test]
+    fn serial_capture_is_optional_and_can_be_drained() {
+        let mut bus = create_test_bus();
+
+        // Capture is disabled by default.
+        bus.write_byte(0xFF01, b'A');
+        bus.write_byte(0xFF02, 0x81);
+
+        bus.advance_cpu_cycles(4096);
+
+        assert_eq!(bus.take_serial_output(), (Vec::new(), 0));
+
+        bus.set_serial_capture(true);
+
+        bus.write_byte(0xFF01, b'B');
+        bus.write_byte(0xFF02, 0x81);
+
+        bus.advance_cpu_cycles(4092);
+
+        // Incomplete transfers must not be captured.
+        assert_eq!(bus.take_serial_output(), (Vec::new(), 0));
+
+        bus.advance_cpu_cycles(4);
+
+        assert_eq!(bus.take_serial_output(), (vec![b'B'], 0));
+
+        // Reading the output drains the capture buffer.
+        assert_eq!(bus.take_serial_output(), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn serial_capture_prevents_unbounded_growth() {
+        let mut bus = create_test_bus();
+
+        bus.set_serial_capture(true);
+
+        // Exercise the completed-transfer handler directly.
+        for _ in 0..SERIAL_CAPTURE_LIMIT + 1 {
+            bus.complete_serial_transfer(b'A');
+        }
+
+        let (output, dropped) = bus.take_serial_output();
+
+        assert_eq!(output.len(), SERIAL_CAPTURE_LIMIT);
+        assert_eq!(dropped, 1);
+
+        assert_eq!(bus.take_serial_output(), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn external_serial_clock_exchanges_bytes() {
+        let mut bus = create_test_bus();
+
+        bus.set_serial_capture(true);
+
+        bus.write_byte(0xFF01, 0xA5);
+
+        // Start transfer using external clock.
+        bus.write_byte(0xFF02, 0x80);
+
+        let incoming = 0x3C;
+        let mut outgoing = 0u8;
+
+        for bit in (0..8).rev() {
+            let incoming_bit = incoming & (1 << bit) != 0;
+
+            let outgoing_bit = bus.clock_serial_external_bit(incoming_bit).unwrap();
+
+            outgoing = (outgoing << 1) | u8::from(outgoing_bit);
+
+            if bit != 0 {
+                assert_eq!(bus.read_byte(0xFF0F) & 0x08, 0);
+            }
+        }
+
+        assert_eq!(outgoing, 0xA5);
+        assert_eq!(bus.read_byte(0xFF01), 0x3C);
+
+        assert_eq!(bus.read_byte(0xFF02) & 0x80, 0);
+        assert_eq!(bus.read_byte(0xFF0F) & 0x08, 0x08);
+
+        assert_eq!(bus.take_serial_output(), (vec![0xA5], 0));
+
+        // Additional pulses must not transfer more data.
+        assert_eq!(bus.clock_serial_external_bit(true), None);
     }
 }

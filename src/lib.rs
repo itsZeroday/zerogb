@@ -9,4 +9,5 @@ pub mod joypad;
 pub mod model;
 pub mod ppu;
 pub mod save;
+pub mod serial;
 pub mod timer;
