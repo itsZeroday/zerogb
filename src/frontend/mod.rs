@@ -1,5 +1,6 @@
 //! Native desktop frontend for ZeroGB.
 
+mod audio;
 mod pacing;
 
 use std::error::Error;
@@ -14,6 +15,10 @@ use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use pacing::FramePacer;
 
 use zerogb::joypad::{Button, Buttons};
+
+use audio::AudioPlayer;
+
+use zerogb::{AUDIO_BUFFER_CAPACITY, StereoSample};
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -33,6 +38,24 @@ pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), 
     )?;
 
     window.set_target_fps(60);
+
+    let mut audio_player = match AudioPlayer::new() {
+        Ok(player) => {
+            emulator.set_audio_enabled(true);
+
+            Some(player)
+        }
+
+        Err(error) => {
+            eprintln!("Audio unavailable: {error}");
+
+            emulator.set_audio_enabled(false);
+
+            None
+        }
+    };
+
+    let mut audio_samples: Vec<StereoSample> = Vec::with_capacity(AUDIO_BUFFER_CAPACITY);
 
     let mut pacer = FramePacer::new();
     let mut previous_time = Instant::now();
@@ -55,6 +78,25 @@ pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), 
         // Print diagnostics once per F1 keypress.
         if window.is_key_pressed(Key::F1, minifb::KeyRepeat::No) {
             print_diagnostics(emulator);
+
+            if let Some(player) = &audio_player {
+                player.print_diagnostics();
+            }
+        }
+
+        // Handle frontend audio controls.
+        if let Some(player) = &audio_player {
+            if window.is_key_pressed(Key::F2, minifb::KeyRepeat::No) {
+                player.toggle_mute();
+            }
+
+            if window.is_key_pressed(Key::F3, minifb::KeyRepeat::No) {
+                player.adjust_volume(-10);
+            }
+
+            if window.is_key_pressed(Key::F4, minifb::KeyRepeat::No) {
+                player.adjust_volume(10);
+            }
         }
 
         while pacer.has_work() {
@@ -76,6 +118,25 @@ pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), 
             }
 
             pacer.consume(advanced);
+        }
+
+        // Fall back to silent emulation if the native
+        // audio stream encounters a runtime error.
+        if audio_player.as_ref().is_some_and(AudioPlayer::has_failed) {
+            emulator.set_audio_enabled(false);
+
+            audio_player = None;
+
+            eprintln!("Native audio disabled after stream failure",);
+        }
+
+        // Transfer generated PCM frames to native playback.
+        if let Some(player) = &audio_player {
+            audio_samples.clear();
+
+            emulator.drain_audio_samples(&mut audio_samples);
+
+            player.enqueue(&audio_samples);
         }
 
         // Periodically persist cartridge RAM and RTC state.
