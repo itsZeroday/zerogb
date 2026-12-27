@@ -55,6 +55,7 @@ struct ZeroGbApp {
 
     fast_forward: bool,
     fast_speed: RunSpeed,
+    paused: bool,
 
     save_directory: PathBuf,
     save_override: Option<PathBuf>,
@@ -93,6 +94,7 @@ impl ZeroGbApp {
 
             fast_forward: false,
             fast_speed: RunSpeed::X4,
+            paused: false,
 
             save_directory: std::env::var_os("ZEROGB_SAVE_DIR")
                 .map_or_else(|| PathBuf::from("saves"), PathBuf::from),
@@ -177,6 +179,7 @@ impl ZeroGbApp {
 
         self.fast_forward = false;
         self.faulted = false;
+        self.paused = false;
 
         self.pacer.set_speed(RunSpeed::Normal);
 
@@ -234,7 +237,7 @@ impl ZeroGbApp {
         // or a replacement cartridge failed to load.
         if let Some(session) = &mut self.session {
             session.emulator.set_audio_enabled(
-                !self.fast_forward && !self.faulted && self.audio_player.is_some(),
+                !self.paused && !self.fast_forward && !self.faulted && self.audio_player.is_some(),
             );
         }
 
@@ -249,6 +252,7 @@ impl ZeroGbApp {
 
         self.fast_forward = false;
         self.faulted = false;
+        self.paused = false;
 
         self.pacer.set_speed(RunSpeed::Normal);
 
@@ -277,11 +281,15 @@ impl ZeroGbApp {
                 Some(MenuAction::CloseRom)
             } else if pressed_once(ctx, egui::Key::Q) {
                 Some(MenuAction::Exit)
+            } else if pressed_once(ctx, egui::Key::R) {
+                Some(MenuAction::ResetRom)
             } else {
                 None
             }
         } else if self.session.is_none() {
             None
+        } else if pressed_once(ctx, egui::Key::F8) {
+            Some(MenuAction::TogglePause)
         } else if pressed_once(ctx, egui::Key::F1) {
             Some(MenuAction::Diagnostics)
         } else if pressed_once(ctx, egui::Key::F2) {
@@ -495,6 +503,7 @@ impl ZeroGbApp {
 
             audio_available: self.audio_player.is_some(),
             faulted: self.faulted,
+            paused: self.paused,
         }
     }
 
@@ -565,6 +574,14 @@ impl ZeroGbApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
 
+            MenuAction::TogglePause => {
+                self.toggle_pause();
+            }
+
+            MenuAction::ResetRom => {
+                self.reset_active_rom();
+            }
+
             MenuAction::ToggleFastForward => {
                 self.set_speed_controls(!self.fast_forward, self.fast_speed);
             }
@@ -609,6 +626,69 @@ impl ZeroGbApp {
                 self.help_page = Some(page);
             }
         }
+    }
+
+    /// Toggles suspension of emulated hardware execution.
+    fn toggle_pause(&mut self) {
+        if self.session.is_none() || self.faulted {
+            return;
+        }
+
+        self.paused = !self.paused;
+
+        if let Some(session) = &mut self.session {
+            // Release all held buttons while paused.
+            session.emulator.set_buttons(Buttons::default());
+
+            session.emulator.set_audio_enabled(
+                !self.paused && !self.fast_forward && self.audio_player.is_some(),
+            );
+        }
+
+        // Discard pending execution time and queued audio.
+        self.reset_timing();
+
+        if self.paused {
+            println!("Emulation paused");
+        } else {
+            println!("Emulation resumed");
+        }
+    }
+
+    /// Resets the current cartridge and resumes normal execution.
+    fn reset_active_rom(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+
+        if let Err(error) = session.reset() {
+            self.report_error(format!("Cartridge reset failed: {error}"));
+
+            self.reset_timing();
+
+            return;
+        }
+
+        self.paused = false;
+        self.faulted = false;
+        self.fast_forward = false;
+
+        self.pacer.set_speed(RunSpeed::Normal);
+
+        if let Some(session) = &mut self.session {
+            session.emulator.set_run_speed(RunSpeed::Normal);
+
+            session
+                .emulator
+                .set_audio_enabled(self.audio_player.is_some());
+        }
+
+        self.error_message = None;
+
+        self.last_save_check = Instant::now();
+
+        self.reset_timing();
+        self.update_texture();
     }
 }
 
@@ -656,8 +736,8 @@ impl eframe::App for ZeroGbApp {
 
         let control = ctx.input(|input| input.modifiers.command);
 
-        // Advance the active cartridge.
-        if self.session.is_some() && !self.faulted {
+        // Advance the active cartridge only while running.
+        if self.session.is_some() && !self.faulted && !self.paused {
             if let Some(session) = &mut self.session {
                 session
                     .emulator
@@ -694,8 +774,10 @@ impl eframe::App for ZeroGbApp {
 
         interface::draw_help(ctx, &mut self.help_page);
 
-        if self.session.is_some() {
+        if self.session.is_some() && !self.paused && !self.faulted {
             ctx.request_repaint();
+        } else if self.session.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 }

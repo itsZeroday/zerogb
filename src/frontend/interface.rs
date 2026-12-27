@@ -17,6 +17,8 @@ pub(super) enum MenuAction {
 
     ToggleFastForward,
     SelectFastSpeed(RunSpeed),
+    TogglePause,
+    ResetRom,
 
     ToggleMute,
     VolumeDown,
@@ -45,6 +47,7 @@ pub(super) struct MenuState<'a> {
 
     pub(super) audio_available: bool,
     pub(super) faulted: bool,
+    pub(super) paused: bool,
 }
 
 /// Configures the ZeroGB visual theme.
@@ -125,6 +128,27 @@ pub(super) fn draw_menu_bar(ctx: &egui::Context, state: &MenuState<'_>) -> Optio
 
             // Emulation menu.
             ui.menu_button("Emulation", |ui| {
+                let pause_label = if state.paused { "Resume" } else { "Pause" };
+
+                if ui
+                    .add_enabled(running, egui::Button::new(pause_label))
+                    .on_hover_text("F8")
+                    .clicked()
+                {
+                    action = Some(MenuAction::TogglePause);
+                    ui.close();
+                }
+
+                if ui
+                    .add_enabled(loaded, egui::Button::new("Reset Cartridge"))
+                    .on_hover_text("Ctrl + R")
+                    .clicked()
+                {
+                    action = Some(MenuAction::ResetRom);
+                    ui.close();
+                }
+
+                ui.separator();
                 ui.add_enabled_ui(running, |ui| {
                     ui.menu_button("Fast-forward", |ui| {
                         if ui
@@ -234,6 +258,8 @@ pub(super) fn draw_status_bar(ctx: &egui::Context, state: &MenuState<'_>) {
 
             if state.faulted {
                 ui.colored_label(egui::Color32::LIGHT_RED, "Stopped");
+            } else if state.paused {
+                ui.colored_label(egui::Color32::from_rgb(185, 175, 217), "Paused");
             } else if state.fast_forward {
                 ui.colored_label(
                     egui::Color32::from_rgb(185, 175, 217),
@@ -249,7 +275,7 @@ pub(super) fn draw_status_bar(ctx: &egui::Context, state: &MenuState<'_>) {
                 "Audio idle"
             } else if !state.audio_available {
                 "Audio unavailable"
-            } else if state.fast_forward || state.faulted {
+            } else if state.paused || state.fast_forward || state.faulted {
                 "Audio paused"
             } else {
                 "Audio ready"
@@ -294,6 +320,8 @@ pub(super) fn draw_help(ctx: &egui::Context, page: &mut Option<HelpPage>) {
                             ("B", "Z"),
                             ("Start", "Enter"),
                             ("Select", "Shift"),
+                            ("Pause / Resume", "F8"),
+                            ("Reset Cartridge", "Ctrl + R"),
                         ] {
                             ui.label(name);
                             ui.label(key);

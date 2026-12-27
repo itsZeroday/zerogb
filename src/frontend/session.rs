@@ -107,7 +107,25 @@ impl GameSession {
 
         Ok(())
     }
+
+    /// Resets the active cartridge without unloading it.
+    pub(super) fn reset(&mut self) -> std::io::Result<()> {
+        // Persist dirty cartridge RAM before rebuilding hardware.
+        self.flush()?;
+
+        self.emulator.reset_hardware()?;
+
+        // Restore host-side serial capture preferences.
+        let capture_serial = std::env::var("ZEROGB_SERIAL").is_ok_and(|value| value == "1");
+
+        self.emulator.set_serial_capture(capture_serial);
+
+        println!("Cartridge reset: {}", self.title());
+
+        Ok(())
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +246,32 @@ mod tests {
         assert!(GameSession::load(&path, Some(&path), directory.path(),).is_err());
 
         assert_eq!(fs::read(&path).unwrap(), rom);
+    }
+
+    #[test]
+    fn resets_loaded_cartridge_without_rereading_rom() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let path = directory.path().join("reset.gbc");
+
+        fs::write(&path, create_test_rom(0x00, 0x00)).unwrap();
+
+        let mut session = GameSession::load(&path, None, directory.path()).unwrap();
+
+        session.emulator.step().unwrap();
+
+        assert_ne!(session.emulator.cpu().registers.pc, 0x0100);
+
+        // Prove that resetting uses the ROM already in memory.
+        fs::remove_file(&path).unwrap();
+
+        session.reset().unwrap();
+
+        assert_eq!(session.emulator.cpu().registers.pc, 0x0100);
+
+        assert_eq!(session.emulator.bus().clock().total_dots(), 0);
+
+        assert_eq!(session.title(), "ZEROGB");
+        assert_eq!(session.rom_path, path);
     }
 }
