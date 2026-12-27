@@ -6,6 +6,8 @@ use eframe::egui;
 
 use zerogb::clock::RunSpeed;
 
+use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
+
 const MAX_RECENT_ROMS: usize = 10;
 
 /// Represents an action requested by the graphical interface.
@@ -26,6 +28,11 @@ pub(super) enum MenuAction {
 
     Diagnostics,
     ShowHelp(HelpPage),
+
+    ResizeWindow(u8),
+    ToggleIntegerScaling,
+    ToggleFullscreen,
+    ToggleStatusBar,
 }
 
 /// Available application help windows.
@@ -48,6 +55,10 @@ pub(super) struct MenuState<'a> {
     pub(super) audio_available: bool,
     pub(super) faulted: bool,
     pub(super) paused: bool,
+
+    pub(super) integer_scaling: bool,
+    pub(super) fullscreen: bool,
+    pub(super) show_status_bar: bool,
 }
 
 /// Configures the ZeroGB visual theme.
@@ -204,6 +215,52 @@ pub(super) fn draw_menu_bar(ctx: &egui::Context, state: &MenuState<'_>) -> Optio
                         }
                     });
                 });
+            });
+            // View menu.
+            ui.menu_button("View", |ui| {
+                ui.add_enabled_ui(!state.fullscreen, |ui| {
+                    ui.menu_button("Window Size", |ui| {
+                        for scale in 1..=6u8 {
+                            let width = SCREEN_WIDTH * usize::from(scale);
+                            let height = SCREEN_HEIGHT * usize::from(scale);
+
+                            let label = format!("{}x ({} × {})", scale, width, height);
+
+                            if ui.button(label).clicked() {
+                                action = Some(MenuAction::ResizeWindow(scale));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+
+                ui.separator();
+
+                if ui
+                    .selectable_label(state.integer_scaling, "Integer Scaling")
+                    .clicked()
+                {
+                    action = Some(MenuAction::ToggleIntegerScaling);
+                    ui.close();
+                }
+
+                if ui
+                    .selectable_label(state.fullscreen, "Fullscreen (F11)")
+                    .clicked()
+                {
+                    action = Some(MenuAction::ToggleFullscreen);
+                    ui.close();
+                }
+
+                ui.separator();
+
+                if ui
+                    .selectable_label(state.show_status_bar, "Show Status Bar")
+                    .clicked()
+                {
+                    action = Some(MenuAction::ToggleStatusBar);
+                    ui.close();
+                }
             });
 
             // Development tools.

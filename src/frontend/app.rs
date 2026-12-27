@@ -12,6 +12,7 @@ use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use zerogb::{AUDIO_BUFFER_CAPACITY, StereoSample};
 
 use super::audio::AudioPlayer;
+use super::display;
 use super::interface::{self, HelpPage, MenuAction, MenuState};
 use super::pacing::FramePacer;
 use super::session::GameSession;
@@ -23,7 +24,7 @@ pub fn run_ui(initial_rom: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([800.0, 720.0])
-            .with_min_inner_size([320.0, 288.0]),
+            .with_min_inner_size(display::MIN_WINDOW_SIZE),
 
         vsync: true,
         renderer: eframe::Renderer::Glow,
@@ -69,6 +70,11 @@ struct ZeroGbApp {
 
     recent_roms: Vec<PathBuf>,
     help_page: Option<HelpPage>,
+
+    integer_scaling: bool,
+    fullscreen: bool,
+    show_status_bar: bool,
+    pending_window_scale: Option<u8>,
 }
 
 impl ZeroGbApp {
@@ -107,6 +113,11 @@ impl ZeroGbApp {
             faulted: false,
             recent_roms: Vec::new(),
             help_page: None,
+
+            integer_scaling: true,
+            fullscreen: false,
+            show_status_bar: true,
+            pending_window_scale: None,
         };
 
         if let Some(path) = initial_rom
@@ -273,6 +284,12 @@ impl ZeroGbApp {
     /// Converts keyboard shortcuts into application commands.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let control = ctx.input(|input| input.modifiers.command);
+
+        if pressed_once(ctx, egui::Key::F11) {
+            self.handle_menu_action(ctx, MenuAction::ToggleFullscreen);
+
+            return;
+        }
 
         let action = if control {
             if pressed_once(ctx, egui::Key::O) {
@@ -462,15 +479,11 @@ impl ZeroGbApp {
                     return;
                 }
 
-                let available = ui.available_rect_before_wrap();
-
-                let screen = egui::vec2(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32);
-
-                let scale = (available.width() / screen.x)
-                    .min(available.height() / screen.y)
-                    .max(0.0);
-
-                let destination = egui::Rect::from_center_size(available.center(), screen * scale);
+                let destination = display::display_rect(
+                    ui.available_rect_before_wrap(),
+                    ctx.pixels_per_point(),
+                    self.integer_scaling,
+                );
 
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
@@ -504,6 +517,10 @@ impl ZeroGbApp {
             audio_available: self.audio_player.is_some(),
             faulted: self.faulted,
             paused: self.paused,
+
+            integer_scaling: self.integer_scaling,
+            fullscreen: self.fullscreen,
+            show_status_bar: self.show_status_bar,
         }
     }
 
@@ -625,6 +642,33 @@ impl ZeroGbApp {
             MenuAction::ShowHelp(page) => {
                 self.help_page = Some(page);
             }
+
+            MenuAction::ResizeWindow(scale) => {
+                if !self.fullscreen {
+                    self.integer_scaling = true;
+                    self.pending_window_scale = Some(scale);
+                }
+            }
+
+            MenuAction::ToggleIntegerScaling => {
+                self.integer_scaling = !self.integer_scaling;
+
+                println!("Integer scaling: {}", self.integer_scaling);
+
+                ctx.request_repaint();
+            }
+
+            MenuAction::ToggleFullscreen => {
+                self.toggle_fullscreen(ctx);
+            }
+
+            MenuAction::ToggleStatusBar => {
+                self.show_status_bar = !self.show_status_bar;
+
+                println!("Status bar: {}", self.show_status_bar);
+
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -690,10 +734,55 @@ impl ZeroGbApp {
         self.reset_timing();
         self.update_texture();
     }
+
+    /// Toggles the native window's fullscreen state.
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+
+        self.pending_window_scale = None;
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+
+        println!("Fullscreen: {}", self.fullscreen);
+
+        ctx.request_repaint();
+    }
+
+    /// Applies a pending window-size preset after laying
+    /// out the menu bar and status bar.
+    fn apply_window_resize(&mut self, ctx: &egui::Context) {
+        let Some(scale) = self.pending_window_scale.take() else {
+            return;
+        };
+
+        if self.fullscreen {
+            return;
+        }
+
+        let chrome_height = (ctx.content_rect().height() - ctx.available_rect().height()).max(0.0);
+
+        let size = display::window_inner_size(scale, ctx.pixels_per_point(), chrome_height);
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+
+        println!(
+            "Window preset: {}x ({} × {})",
+            scale,
+            SCREEN_WIDTH * usize::from(scale),
+            SCREEN_HEIGHT * usize::from(scale),
+        );
+
+        ctx.request_repaint();
+    }
 }
 
 impl eframe::App for ZeroGbApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Synchronize with fullscreen changes reported
+        // by the native window manager.
+        if let Some(fullscreen) = ctx.input(|input| input.viewport().fullscreen) {
+            self.fullscreen = fullscreen;
+        }
         // Protect unsaved cartridge state during shutdown.
         if ctx.input(|input| input.viewport().close_requested()) {
             match self.close_rom() {
@@ -766,10 +855,14 @@ impl eframe::App for ZeroGbApp {
 
         self.update_saves();
 
-        // Panels must be drawn before the central display.
-        interface::draw_status_bar(ctx, &self.menu_state());
+        if self.show_status_bar {
+            interface::draw_status_bar(ctx, &self.menu_state());
+        }
 
         self.draw_errors(ctx);
+
+        self.apply_window_resize(ctx);
+
         self.draw_display(ctx);
 
         interface::draw_help(ctx, &mut self.help_page);

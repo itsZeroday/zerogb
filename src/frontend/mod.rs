@@ -14,6 +14,9 @@ mod session;
 #[cfg(feature = "desktop-ui")]
 mod interface;
 
+#[cfg(feature = "desktop-ui")]
+mod display;
+
 use std::error::Error;
 use std::time::{Duration, Instant};
 use zerogb::save::SaveFile;
