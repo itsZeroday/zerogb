@@ -9,6 +9,7 @@
 # Save files
 *.sav
 *.srm
+*.rtc
 
 # Local firmware
 /roms/
