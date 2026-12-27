@@ -14,14 +14,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 || args.len() > 3 {
-        eprintln!("Usage: zerogb <rom_path> [instruction_limit | --gui]");
+        eprintln!("Usage: zerogb <rom_path> [instruction_limit | --gui | --ui]");
 
         std::process::exit(1);
     }
 
     let rom_path = &args[1];
 
-    let graphical = args.get(2).is_some_and(|value| value == "--gui");
+    let graphical = args
+        .get(2)
+        .is_some_and(|value| matches!(value.as_str(), "--gui" | "--ui"));
+
+    if args.get(2).is_some_and(|value| value == "--ui") && !cfg!(feature = "desktop-ui") {
+        return Err("Build with --features desktop-ui to use the new interface.".into());
+    }
 
     let instruction_limit: u64 = match args.get(2) {
         Some(value) if !graphical => value.parse()?,
@@ -133,7 +139,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             emulator.set_serial_capture(capture_serial);
 
-            frontend::run(&mut emulator, save_file.as_ref())?;
+            #[cfg(feature = "desktop-ui")]
+            let frontend_result = if args[2] == "--ui" {
+                frontend::run_ui(&mut emulator, save_file.as_ref())
+            } else {
+                frontend::run(&mut emulator, save_file.as_ref())
+            };
+
+            #[cfg(not(feature = "desktop-ui"))]
+            let frontend_result = frontend::run(&mut emulator, save_file.as_ref());
 
             // Persist remaining cartridge state on normal shutdown.
             if let Some(save) = save_file.as_ref() {
@@ -145,6 +159,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     println!("RTC saved on shutdown: {}", save.rtc_path().display());
                 }
             }
+            frontend_result?;
 
             return Ok(());
         }

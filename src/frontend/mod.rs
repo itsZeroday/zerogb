@@ -1,7 +1,12 @@
 //! Native desktop frontend for ZeroGB.
 
+#[cfg(feature = "desktop-ui")]
+mod app;
 mod audio;
 mod pacing;
+
+#[cfg(feature = "desktop-ui")]
+pub use app::run_ui;
 
 use std::error::Error;
 use std::time::{Duration, Instant};
@@ -86,32 +91,27 @@ pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), 
         // Print diagnostics once per F1 keypress.
         if window.is_key_pressed(Key::F1, minifb::KeyRepeat::No) {
             print_diagnostics(emulator);
-            // Print diagnostics once per F1 keypress.
-            if window.is_key_pressed(Key::F1, minifb::KeyRepeat::No) {
-                print_diagnostics(emulator);
 
-                println!();
-                println!("Emulation Speed");
-                println!("--------------------------------");
-                println!("Fast-forward:    {}", fast_forward);
+            println!();
+            println!("Emulation Speed");
+            println!("--------------------------------");
+            println!("Fast-forward:    {}", fast_forward);
 
-                println!(
-                    "Current Speed:   {}x",
-                    if fast_forward {
-                        fast_speed.multiplier()
-                    } else {
-                        1
-                    }
-                );
+            println!(
+                "Current Speed:   {}x",
+                if fast_forward {
+                    fast_speed.multiplier()
+                } else {
+                    1
+                }
+            );
 
-                println!("Selected Speed:  {}x", fast_speed.multiplier());
-            }
+            println!("Selected Speed:  {}x", fast_speed.multiplier());
 
             if let Some(player) = &audio_player {
                 player.print_diagnostics();
             }
         }
-
 
         // Handle frontend audio controls.
         if let Some(player) = &audio_player {
