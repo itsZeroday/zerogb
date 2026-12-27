@@ -12,6 +12,7 @@ use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use zerogb::{AUDIO_BUFFER_CAPACITY, StereoSample};
 
 use super::audio::AudioPlayer;
+use super::config;
 use super::diagnostics::{DiagnosticsWindow, Section, Snapshot};
 use super::display;
 use super::interface::{self, HelpPage, MenuAction, MenuState};
@@ -23,9 +24,26 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Launches the graphical desktop application.
 pub fn run_ui(initial_rom: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let configuration = match config::load_or_create() {
+        Ok((path, configuration)) => {
+            println!("Configuration: {}", path.display());
+
+            configuration
+        }
+
+        Err(error) => {
+            eprintln!("Configuration unavailable: {error}");
+
+            eprintln!("Using default application settings.");
+
+            config::Config::default()
+        }
+    };
+
+    let display_settings = configuration.display;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800.0, 720.0])
+            .with_inner_size(display_settings.window_size)
             .with_min_inner_size(display::MIN_WINDOW_SIZE),
 
         vsync: true,
@@ -37,7 +55,7 @@ pub fn run_ui(initial_rom: Option<&Path>) -> Result<(), Box<dyn Error>> {
     eframe::run_native(
         "ZeroGB",
         options,
-        Box::new(|cc| Ok(Box::new(ZeroGbApp::new(cc, initial_rom)))),
+        Box::new(move |cc| Ok(Box::new(ZeroGbApp::new(cc, initial_rom, display_settings)))),
     )?;
 
     Ok(())
@@ -83,7 +101,11 @@ struct ZeroGbApp {
 }
 
 impl ZeroGbApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial_rom: Option<&Path>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_rom: Option<&Path>,
+        display_settings: config::DisplaySettings,
+    ) -> Self {
         interface::apply_theme(&cc.egui_ctx);
 
         let image = egui::ColorImage::filled([SCREEN_WIDTH, SCREEN_HEIGHT], egui::Color32::BLACK);
@@ -119,9 +141,9 @@ impl ZeroGbApp {
             recent_roms: Vec::new(),
             help_page: None,
 
-            integer_scaling: true,
+            integer_scaling: display_settings.integer_scaling,
             fullscreen: false,
-            show_status_bar: true,
+            show_status_bar: display_settings.show_status_bar,
             pending_window_scale: None,
             diagnostics: DiagnosticsWindow::new(),
             window_title_path: None,

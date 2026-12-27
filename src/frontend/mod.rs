@@ -4,20 +4,18 @@
 mod app;
 mod audio;
 mod pacing;
-
 #[cfg(feature = "desktop-ui")]
 pub use app::run_ui;
-
 #[cfg(feature = "desktop-ui")]
-mod session;
-
-#[cfg(feature = "desktop-ui")]
-mod interface;
-
+mod config;
 #[cfg(feature = "desktop-ui")]
 mod display;
 #[cfg(feature = "desktop-ui")]
+mod interface;
+#[cfg(feature = "desktop-ui")]
 mod performance;
+#[cfg(feature = "desktop-ui")]
+mod session;
 
 mod diagnostics;
 
