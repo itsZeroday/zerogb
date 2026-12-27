@@ -1,24 +1,5 @@
-# Rust build artifacts
-/target/
-
-# Game ROMs
-*.gb
-*.gbc
-*.gba
-
-# Save files
-*.sav
-*.srm
-
-# Local firmware
-/roms/
-/bios/
-
-# Debug output
-/framebuffer.png
-/frame-*.ppm
-*.log
-
-# Local configuration
-.env
-.env.*
+/target
+*.rtc
+*.rtc.tmp-*
+/saves
+/saves-*
