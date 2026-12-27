@@ -91,11 +91,11 @@ pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), 
             }
 
             if window.is_key_pressed(Key::F3, minifb::KeyRepeat::No) {
-                player.adjust_volume(-10);
+                player.adjust_volume(-1);
             }
 
             if window.is_key_pressed(Key::F4, minifb::KeyRepeat::No) {
-                player.adjust_volume(10);
+                player.adjust_volume(1);
             }
         }
 

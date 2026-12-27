@@ -14,7 +14,7 @@ use zerogb::{AUDIO_BUFFER_CAPACITY, AUDIO_SAMPLE_RATE, StereoSample};
 
 const PRIME_FRAMES: usize = 1600;
 
-const DEFAULT_VOLUME: u8 = 50;
+const DEFAULT_VOLUME: u8 = 5;
 
 /// Holds audio frames awaiting playback.
 struct PlaybackQueue {
