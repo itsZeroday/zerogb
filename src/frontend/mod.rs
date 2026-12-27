@@ -16,6 +16,8 @@ mod interface;
 
 #[cfg(feature = "desktop-ui")]
 mod display;
+#[cfg(feature = "desktop-ui")]
+mod performance;
 
 mod diagnostics;
 

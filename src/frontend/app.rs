@@ -16,6 +16,7 @@ use super::diagnostics::{DiagnosticsWindow, Section, Snapshot};
 use super::display;
 use super::interface::{self, HelpPage, MenuAction, MenuState};
 use super::pacing::FramePacer;
+use super::performance::PerformanceMonitor;
 use super::session::GameSession;
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
@@ -77,6 +78,8 @@ struct ZeroGbApp {
     show_status_bar: bool,
     pending_window_scale: Option<u8>,
     diagnostics: DiagnosticsWindow,
+    window_title_path: Option<PathBuf>,
+    performance: PerformanceMonitor,
 }
 
 impl ZeroGbApp {
@@ -121,6 +124,8 @@ impl ZeroGbApp {
             show_status_bar: true,
             pending_window_scale: None,
             diagnostics: DiagnosticsWindow::new(),
+            window_title_path: None,
+            performance: PerformanceMonitor::new(),
         };
 
         if let Some(path) = initial_rom
@@ -130,6 +135,24 @@ impl ZeroGbApp {
         }
 
         app
+    }
+
+    /// Synchronizes the native title with the active cartridge.
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let path = self
+            .session
+            .as_ref()
+            .map(|session| session.rom_path.as_path());
+
+        if self.window_title_path.as_deref() == path {
+            return;
+        }
+
+        let title = interface::window_title(path);
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+
+        self.window_title_path = path.map(Path::to_path_buf);
     }
 
     /// Reports errors without terminating the application.
@@ -147,6 +170,8 @@ impl ZeroGbApp {
         self.previous_time = Instant::now();
 
         self.audio_samples.clear();
+
+        self.performance.reset();
 
         if let Some(player) = &self.audio_player {
             player.clear_pending();
@@ -257,6 +282,37 @@ impl ZeroGbApp {
         }
 
         self.reset_timing();
+    }
+
+    /// Handles ROM files dropped onto the application.
+    ///
+    /// Returns true when a file-drop event was consumed.
+    fn handle_dropped_rom(&mut self, ctx: &egui::Context) -> bool {
+        let files = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+
+        if files.is_empty() {
+            return false;
+        }
+
+        match interface::dropped_rom_path(&files) {
+            Ok(Some(path)) => {
+                if let Err(error) = self.open_rom(path) {
+                    self.report_error(error.to_string());
+                }
+
+                self.reset_timing();
+            }
+
+            Ok(None) => {}
+
+            Err(error) => {
+                self.report_error(error.to_string());
+            }
+        }
+
+        ctx.request_repaint();
+
+        true
     }
 
     /// Flushes and unloads the current cartridge.
@@ -424,24 +480,39 @@ impl ZeroGbApp {
         }
     }
 
-    /// Displays error messages without crashing the UI.
+    /// Displays application errors without blocking emulation.
     fn draw_errors(&mut self, ctx: &egui::Context) {
-        if let Some(message) = &self.error_message {
-            let mut dismiss = false;
+        let Some(message) = &self.error_message else {
+            return;
+        };
 
-            egui::TopBottomPanel::bottom("errors").show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(egui::Color32::LIGHT_RED, message);
+        let mut dismiss = false;
 
-                    if ui.button("Dismiss").clicked() {
-                        dismiss = true;
-                    }
-                });
+        egui::TopBottomPanel::bottom("errors").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    egui::RichText::new("Error").strong(),
+                );
+
+                ui.separator();
+
+                ui.label(message);
             });
 
-            if dismiss {
-                self.error_message = None;
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Copy error").clicked() {
+                    ctx.copy_text(message.clone());
+                }
+
+                if ui.button("Dismiss").clicked() {
+                    dismiss = true;
+                }
+            });
+        });
+
+        if dismiss {
+            self.error_message = None;
         }
     }
 
@@ -453,32 +524,7 @@ impl ZeroGbApp {
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(18, 20, 25)))
             .show(ctx, |ui| {
                 if self.session.is_none() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(ui.available_height() * 0.3);
-
-                        ui.heading(
-                            egui::RichText::new("ZeroGB")
-                                .size(32.0)
-                                .color(egui::Color32::from_rgb(185, 175, 217)),
-                        );
-
-                        ui.add_space(12.0);
-
-                        ui.label("No cartridge loaded");
-
-                        ui.add_space(16.0);
-
-                        if ui
-                            .add_sized([160.0, 36.0], egui::Button::new("Open ROM"))
-                            .clicked()
-                        {
-                            open_requested = true;
-                        }
-
-                        ui.add_space(8.0);
-
-                        ui.weak("Ctrl + O");
-                    });
+                    open_requested = interface::draw_empty_state(ui);
 
                     return;
                 }
@@ -525,6 +571,12 @@ impl ZeroGbApp {
             integer_scaling: self.integer_scaling,
             fullscreen: self.fullscreen,
             show_status_bar: self.show_status_bar,
+            performance: self.performance.reading(),
+
+            cgb_mode: self
+                .session
+                .as_ref()
+                .map(|session| session.emulator.bus().ppu().cgb_mode()),
         }
     }
 
@@ -830,6 +882,29 @@ impl ZeroGbApp {
             snapshot
         });
     }
+
+    /// Updates measured emulation performance.
+    fn update_performance(&mut self) {
+        if self.paused || self.faulted {
+            self.performance.reset();
+
+            return;
+        }
+
+        let Some(session) = self.session.as_ref() else {
+            self.performance.reset();
+
+            return;
+        };
+
+        let bus = session.emulator.bus();
+
+        self.performance.observe(
+            Instant::now(),
+            bus.clock().total_dots(),
+            bus.ppu().completed_frames(),
+        );
+    }
 }
 
 impl eframe::App for ZeroGbApp {
@@ -851,6 +926,8 @@ impl eframe::App for ZeroGbApp {
                 }
             }
         }
+
+        let drop_handled = self.handle_dropped_rom(ctx);
 
         // Release retained widget focus during gameplay.
         if self.session.is_some() && self.help_page.is_none() && !egui::Popup::is_any_open(ctx) {
@@ -875,7 +952,7 @@ impl eframe::App for ZeroGbApp {
         // unintended Game Boy input.
         let interface_active = egui::Popup::is_any_open(ctx) || self.help_page.is_some();
 
-        if !interface_active && !menu_action {
+        if !interface_active && !menu_action && !drop_handled {
             self.handle_shortcuts(ctx);
         }
 
@@ -884,13 +961,13 @@ impl eframe::App for ZeroGbApp {
         // Advance the active cartridge only while running.
         if self.session.is_some() && !self.faulted && !self.paused {
             if let Some(session) = &mut self.session {
-                session
-                    .emulator
-                    .set_buttons(if control || interface_active || menu_action {
+                session.emulator.set_buttons(
+                    if control || interface_active || menu_action || drop_handled {
                         Buttons::default()
                     } else {
                         read_keyboard(ctx)
-                    });
+                    },
+                );
             }
 
             if let Err(error) = self.advance_emulation() {
@@ -910,6 +987,7 @@ impl eframe::App for ZeroGbApp {
         }
 
         self.update_saves();
+        self.update_performance();
 
         if self.show_status_bar {
             interface::draw_status_bar(ctx, &self.menu_state());
@@ -924,6 +1002,8 @@ impl eframe::App for ZeroGbApp {
         self.draw_diagnostics(ctx);
 
         interface::draw_help(ctx, &mut self.help_page);
+
+        self.update_window_title(ctx);
 
         if self.session.is_some() && !self.paused && !self.faulted {
             ctx.request_repaint();
