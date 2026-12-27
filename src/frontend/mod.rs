@@ -8,6 +8,9 @@ mod pacing;
 #[cfg(feature = "desktop-ui")]
 pub use app::run_ui;
 
+#[cfg(feature = "desktop-ui")]
+mod session;
+
 use std::error::Error;
 use std::time::{Duration, Instant};
 use zerogb::save::SaveFile;

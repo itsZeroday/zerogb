@@ -13,27 +13,50 @@ mod frontend;
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
 
+    let ui_requested =
+        (args.len() == 2 && args[1] == "--ui") || (args.len() == 3 && args[2] == "--ui");
+
+    // With the new graphical frontend enabled, launching
+    // without arguments opens the empty application.
+    if ui_requested || (args.len() == 1 && cfg!(feature = "desktop-ui")) {
+        #[cfg(feature = "desktop-ui")]
+        {
+            let initial_rom = if args.len() == 3 {
+                Some(std::path::Path::new(&args[1]))
+            } else {
+                None
+            };
+
+            return frontend::run_ui(initial_rom);
+        }
+
+        #[cfg(not(feature = "desktop-ui"))]
+        {
+            return Err("Build with --features desktop-ui \
+                to use the new interface."
+                .into());
+        }
+    }
+
     if args.len() < 2 || args.len() > 3 {
-        eprintln!("Usage: zerogb <rom_path> [instruction_limit | --gui | --ui]");
+        eprintln!(
+            "Usage: zerogb <rom_path> \
+            [instruction_limit | --gui | --ui]"
+        );
+
+        eprintln!("       zerogb --ui");
 
         std::process::exit(1);
     }
 
     let rom_path = &args[1];
 
-    let graphical = args
-        .get(2)
-        .is_some_and(|value| matches!(value.as_str(), "--gui" | "--ui"));
-
-    if args.get(2).is_some_and(|value| value == "--ui") && !cfg!(feature = "desktop-ui") {
-        return Err("Build with --features desktop-ui to use the new interface.".into());
-    }
+    let graphical = args.get(2).is_some_and(|value| value == "--gui");
 
     let instruction_limit: u64 = match args.get(2) {
         Some(value) if !graphical => value.parse()?,
         _ => 100,
     };
-
     let rom_data = fs::read(rom_path)?;
     let cartridge = Cartridge::new(rom_data)?;
     let header = cartridge.header();
@@ -139,14 +162,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             emulator.set_serial_capture(capture_serial);
 
-            #[cfg(feature = "desktop-ui")]
-            let frontend_result = if args[2] == "--ui" {
-                frontend::run_ui(&mut emulator, save_file.as_ref())
-            } else {
-                frontend::run(&mut emulator, save_file.as_ref())
-            };
-
-            #[cfg(not(feature = "desktop-ui"))]
             let frontend_result = frontend::run(&mut emulator, save_file.as_ref());
 
             // Persist remaining cartridge state on normal shutdown.

@@ -1,60 +1,47 @@
 //! Graphical desktop application for ZeroGB.
 
 use std::error::Error;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use zerogb::clock::RunSpeed;
-use zerogb::emulator::Emulator;
 use zerogb::joypad::{Button, Buttons};
 use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
-use zerogb::save::SaveFile;
 use zerogb::{AUDIO_BUFFER_CAPACITY, StereoSample};
 
 use super::audio::AudioPlayer;
 use super::pacing::FramePacer;
+use super::session::GameSession;
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Runs ZeroGB using the graphical desktop application.
-pub fn run_ui(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), Box<dyn Error>> {
+/// Launches the graphical desktop application.
+pub fn run_ui(initial_rom: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([800.0, 720.0])
             .with_min_inner_size([320.0, 288.0]),
+
         vsync: true,
         renderer: eframe::Renderer::Glow,
+
         ..Default::default()
     };
-
-    let mut failure = None;
 
     eframe::run_native(
         "ZeroGB",
         options,
-        Box::new(|cc| {
-            Ok(Box::new(ZeroGbApp::new(
-                cc,
-                emulator,
-                save_file,
-                &mut failure,
-            )))
-        }),
+        Box::new(|cc| Ok(Box::new(ZeroGbApp::new(cc, initial_rom)))),
     )?;
-
-    if let Some(error) = failure {
-        return Err(std::io::Error::other(error).into());
-    }
 
     Ok(())
 }
 
-/// Holds the state of the desktop application.
-struct ZeroGbApp<'a> {
-    emulator: &'a mut Emulator,
-    save_file: Option<&'a SaveFile>,
-    failure: &'a mut Option<String>,
+/// Maintains the desktop application and active cartridge.
+struct ZeroGbApp {
+    session: Option<GameSession>,
 
     texture: egui::TextureHandle,
 
@@ -67,52 +54,199 @@ struct ZeroGbApp<'a> {
 
     fast_forward: bool,
     fast_speed: RunSpeed,
+
+    save_directory: PathBuf,
+    save_override: Option<PathBuf>,
+
+    // Protect explicit save paths from accidental reuse
+    // across different cartridges.
+    explicit_rom: Option<PathBuf>,
+
+    error_message: Option<String>,
+    faulted: bool,
 }
 
-impl<'a> ZeroGbApp<'a> {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        emulator: &'a mut Emulator,
-        save_file: Option<&'a SaveFile>,
-        failure: &'a mut Option<String>,
-    ) -> Self {
+impl ZeroGbApp {
+    fn new(cc: &eframe::CreationContext<'_>, initial_rom: Option<&Path>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
-        let image = framebuffer_image(emulator.bus().ppu().framebuffer());
+        let image = egui::ColorImage::filled([SCREEN_WIDTH, SCREEN_HEIGHT], egui::Color32::BLACK);
 
         let texture =
             cc.egui_ctx
                 .load_texture("zerogb-framebuffer", image, egui::TextureOptions::NEAREST);
 
-        let audio_player = match AudioPlayer::new() {
-            Ok(player) => {
-                emulator.set_audio_enabled(true);
-                Some(player)
-            }
-
-            Err(error) => {
-                eprintln!("Audio unavailable: {error}");
-                emulator.set_audio_enabled(false);
-                None
-            }
-        };
-
-        Self {
-            emulator,
-            save_file,
-            failure,
+        let mut app = Self {
+            session: None,
             texture,
 
             pacer: FramePacer::new(),
             previous_time: Instant::now(),
             last_save_check: Instant::now(),
 
-            audio_player,
+            audio_player: None,
             audio_samples: Vec::with_capacity(AUDIO_BUFFER_CAPACITY),
 
             fast_forward: false,
             fast_speed: RunSpeed::X4,
+
+            save_directory: std::env::var_os("ZEROGB_SAVE_DIR")
+                .map_or_else(|| PathBuf::from("saves"), PathBuf::from),
+
+            save_override: std::env::var_os("ZEROGB_SAVE_PATH").map(PathBuf::from),
+
+            explicit_rom: None,
+
+            error_message: None,
+            faulted: false,
+        };
+
+        if let Some(path) = initial_rom
+            && let Err(error) = app.open_rom(path)
+        {
+            app.report_error(error.to_string());
         }
+
+        app
+    }
+
+    /// Reports errors without terminating the application.
+    fn report_error(&mut self, message: String) {
+        eprintln!("{message}");
+
+        self.error_message = Some(message);
+    }
+
+    /// Resets host pacing after a blocking operation.
+    fn reset_timing(&mut self) {
+        self.pacer.reset();
+
+        self.previous_time = Instant::now();
+
+        self.audio_samples.clear();
+
+        if let Some(player) = &self.audio_player {
+            player.clear_pending();
+        }
+    }
+
+    /// Saves the currently loaded cartridge, if any.
+    fn flush_session(&mut self) -> std::io::Result<()> {
+        if let Some(session) = &mut self.session {
+            session.flush()?;
+        }
+
+        Ok(())
+    }
+
+    /// Opens a new cartridge without losing the current
+    /// session if loading fails.
+    fn open_rom(&mut self, path: &Path) -> Result<(), Box<dyn Error>> {
+        let canonical_path = std::fs::canonicalize(path)?;
+
+        // A manually specified save path cannot safely
+        // be shared by unrelated cartridges.
+        if self.save_override.is_some()
+            && let Some(existing) = &self.explicit_rom
+            && existing != &canonical_path
+        {
+            return Err("An explicit save path is active. \
+                 Restart ZeroGB before opening a different ROM."
+                .into());
+        }
+
+        // Flush the old game before reading the incoming
+        // game's persistent storage.
+        self.flush_session()?;
+
+        let session = GameSession::load(path, self.save_override.as_deref(), &self.save_directory)?;
+
+        // Only replace the old session after the new
+        // cartridge has loaded successfully.
+        self.session = Some(session);
+
+        if self.save_override.is_some() {
+            self.explicit_rom = Some(canonical_path);
+        }
+
+        self.fast_forward = false;
+        self.faulted = false;
+
+        self.pacer.set_speed(RunSpeed::Normal);
+
+        if self.audio_player.is_none() {
+            match AudioPlayer::new() {
+                Ok(player) => {
+                    self.audio_player = Some(player);
+                }
+
+                Err(error) => {
+                    eprintln!("Audio unavailable: {error}");
+                }
+            }
+        }
+
+        if let Some(session) = &mut self.session {
+            session
+                .emulator
+                .set_audio_enabled(self.audio_player.is_some());
+        }
+
+        self.last_save_check = Instant::now();
+
+        self.error_message = None;
+
+        self.reset_timing();
+
+        Ok(())
+    }
+
+    /// Opens the operating system's native ROM picker.
+    fn pick_rom(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.emulator.set_buttons(Buttons::default());
+
+            session.emulator.set_audio_enabled(false);
+        }
+
+        self.reset_timing();
+
+        let selected = rfd::FileDialog::new()
+            .set_title("Open Game Boy ROM")
+            .add_filter("Game Boy ROM", &["gb", "gbc"])
+            .pick_file();
+
+        if let Some(path) = selected
+            && let Err(error) = self.open_rom(&path)
+        {
+            self.report_error(error.to_string());
+        }
+
+        // Restore audio if the dialog was cancelled
+        // or a replacement cartridge failed to load.
+        if let Some(session) = &mut self.session {
+            session.emulator.set_audio_enabled(
+                !self.fast_forward && !self.faulted && self.audio_player.is_some(),
+            );
+        }
+
+        self.reset_timing();
+    }
+
+    /// Flushes and unloads the current cartridge.
+    fn close_rom(&mut self) -> std::io::Result<()> {
+        self.flush_session()?;
+
+        self.session = None;
+
+        self.fast_forward = false;
+        self.faulted = false;
+
+        self.pacer.set_speed(RunSpeed::Normal);
+
+        self.reset_timing();
+
+        Ok(())
     }
 
     /// Returns the current host emulation speed.
@@ -124,14 +258,16 @@ impl<'a> ZeroGbApp<'a> {
         }
     }
 
-    /// Processes keyboard shortcuts.
+    /// Processes emulation keyboard shortcuts.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if pressed_once(ctx, egui::Key::Escape) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if self.session.is_none() || self.faulted {
+            return;
         }
 
         if pressed_once(ctx, egui::Key::F1) {
-            super::print_diagnostics(self.emulator);
+            if let Some(session) = &self.session {
+                super::print_diagnostics(&session.emulator);
+            }
 
             println!("Emulation Speed: {}x", self.current_speed().multiplier());
 
@@ -169,21 +305,24 @@ impl<'a> ZeroGbApp<'a> {
         if previous_speed != current_speed {
             self.pacer.set_speed(current_speed);
 
-            self.emulator.set_run_speed(current_speed);
+            if let Some(session) = &mut self.session {
+                session.emulator.set_run_speed(current_speed);
 
-            self.emulator
-                .set_audio_enabled(!self.fast_forward && self.audio_player.is_some());
-
-            if let Some(player) = &self.audio_player {
-                player.clear_pending();
+                session
+                    .emulator
+                    .set_audio_enabled(!self.fast_forward && self.audio_player.is_some());
             }
 
-            println!("Emulation Speed: {}x", current_speed.multiplier());
+            self.reset_timing();
         }
     }
 
-    /// Executes the currently available emulation budget.
+    /// Executes the currently available hardware budget.
     fn advance_emulation(&mut self) -> Result<(), zerogb::cpu::error::CpuError> {
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+
         let now = Instant::now();
 
         let elapsed = now.duration_since(self.previous_time);
@@ -193,11 +332,11 @@ impl<'a> ZeroGbApp<'a> {
         self.pacer.add_elapsed(elapsed);
 
         while self.pacer.has_work() {
-            let before = self.emulator.bus().clock().total_dots();
+            let before = session.emulator.bus().clock().total_dots();
 
-            self.emulator.step()?;
+            session.emulator.step()?;
 
-            let after = self.emulator.bus().clock().total_dots();
+            let after = session.emulator.bus().clock().total_dots();
 
             let advanced = after - before;
 
@@ -212,34 +351,40 @@ impl<'a> ZeroGbApp<'a> {
         Ok(())
     }
 
-    /// Transfers generated sound to the native audio device.
+    /// Transfers generated audio to the host device.
     fn update_audio(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+
         if self
             .audio_player
             .as_ref()
             .is_some_and(AudioPlayer::has_failed)
         {
-            self.emulator.set_audio_enabled(false);
+            session.emulator.set_audio_enabled(false);
 
             self.audio_player = None;
 
             eprintln!("Native audio disabled after stream failure");
         }
 
-        if self.fast_forward {
+        if self.fast_forward || self.faulted {
             return;
         }
 
         if let Some(player) = &self.audio_player {
             self.audio_samples.clear();
 
-            self.emulator.drain_audio_samples(&mut self.audio_samples);
+            session
+                .emulator
+                .drain_audio_samples(&mut self.audio_samples);
 
             player.enqueue(&self.audio_samples);
         }
     }
 
-    /// Periodically persists battery RAM and RTC state.
+    /// Periodically persists the active cartridge.
     fn update_saves(&mut self) {
         if self.last_save_check.elapsed() < SAVE_INTERVAL {
             return;
@@ -247,40 +392,124 @@ impl<'a> ZeroGbApp<'a> {
 
         self.last_save_check = Instant::now();
 
-        if let Some(save_file) = self.save_file {
-            match self.emulator.flush_save(save_file) {
-                Ok(true) => {
-                    println!("Game saved: {}", save_file.path().display());
+        if let Err(error) = self.flush_session() {
+            self.report_error(format!("Automatic save failed: {error}"));
+        }
+    }
+
+    /// Refreshes the display texture.
+    fn update_texture(&mut self) {
+        if let Some(session) = &self.session {
+            let framebuffer = session.emulator.bus().ppu().framebuffer();
+
+            self.texture.set(
+                framebuffer_image(framebuffer),
+                egui::TextureOptions::NEAREST,
+            );
+        }
+    }
+
+    /// Displays the initial application toolbar.
+    fn draw_toolbar(&mut self, ctx: &egui::Context) {
+        let mut open_requested = false;
+        let mut close_requested = false;
+
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Open ROM").clicked() {
+                    open_requested = true;
                 }
 
-                Ok(false) => {}
-
-                Err(error) => {
-                    eprintln!("Automatic save failed: {error}");
+                if ui
+                    .add_enabled(self.session.is_some(), egui::Button::new("Close ROM"))
+                    .clicked()
+                {
+                    close_requested = true;
                 }
-            }
 
-            if let Err(error) = self.emulator.flush_rtc(save_file) {
-                eprintln!("Automatic RTC save failed: {error}");
+                ui.separator();
+
+                if let Some(session) = &self.session {
+                    ui.label(session.title())
+                        .on_hover_text(session.rom_path.display().to_string());
+
+                    ui.separator();
+
+                    ui.label(format!("{}x", self.current_speed().multiplier()));
+                } else {
+                    ui.label("No cartridge loaded");
+                }
+            });
+        });
+
+        if close_requested && let Err(error) = self.close_rom() {
+            self.report_error(error.to_string());
+        }
+
+        if open_requested {
+            self.pick_rom();
+        }
+    }
+
+    /// Displays error messages without crashing the UI.
+    fn draw_errors(&mut self, ctx: &egui::Context) {
+        if let Some(message) = &self.error_message {
+            let mut dismiss = false;
+
+            egui::TopBottomPanel::bottom("errors").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(egui::Color32::LIGHT_RED, message);
+
+                    if ui.button("Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+
+            if dismiss {
+                self.error_message = None;
             }
         }
     }
 
-    /// Updates the GPU texture from the emulator framebuffer.
-    fn update_texture(&mut self) {
-        let framebuffer = self.emulator.bus().ppu().framebuffer();
+    /// Displays the game or the empty application state.
+    fn draw_display(&mut self, ctx: &egui::Context) {
+        let mut open_requested = false;
 
-        self.texture.set(
-            framebuffer_image(framebuffer),
-            egui::TextureOptions::NEAREST,
-        );
-    }
-
-    /// Draws the game display while preserving its aspect ratio.
-    fn draw_display(&self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(18, 20, 25)))
             .show(ctx, |ui| {
+                if self.session.is_none() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.3);
+
+                        ui.heading(
+                            egui::RichText::new("ZeroGB")
+                                .size(32.0)
+                                .color(egui::Color32::from_rgb(185, 175, 217)),
+                        );
+
+                        ui.add_space(12.0);
+
+                        ui.label("No cartridge loaded");
+
+                        ui.add_space(16.0);
+
+                        if ui
+                            .add_sized([160.0, 36.0], egui::Button::new("Open ROM"))
+                            .clicked()
+                        {
+                            open_requested = true;
+                        }
+
+                        ui.add_space(8.0);
+
+                        ui.weak("Ctrl + O");
+                    });
+
+                    return;
+                }
+
                 let available = ui.available_rect_before_wrap();
 
                 let screen = egui::vec2(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32);
@@ -289,41 +518,101 @@ impl<'a> ZeroGbApp<'a> {
                     .min(available.height() / screen.y)
                     .max(0.0);
 
-                let size = screen * scale;
-
-                let destination = egui::Rect::from_center_size(available.center(), size);
+                let destination = egui::Rect::from_center_size(available.center(), screen * scale);
 
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
                 ui.painter()
                     .image(self.texture.id(), destination, uv, egui::Color32::WHITE);
             });
+
+        if open_requested {
+            self.pick_rom();
+
+            ctx.request_repaint();
+        }
     }
 }
 
-impl eframe::App for ZeroGbApp<'_> {
+impl eframe::App for ZeroGbApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_shortcuts(ctx);
+        // Prevent normal window closure when cartridge
+        // persistence fails.
+        if ctx.input(|input| input.viewport().close_requested()) {
+            match self.close_rom() {
+                Ok(()) => return,
 
-        self.emulator.set_buttons(read_keyboard(ctx));
+                Err(error) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
 
-        if let Err(error) = self.advance_emulation() {
-            eprintln!("Emulation stopped: {error}");
-
-            *self.failure = Some(error.to_string());
-
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-
-            return;
+                    self.report_error(format!("Cannot close: save failed: {error}"));
+                }
+            }
         }
 
-        self.update_audio();
+        let control = ctx.input(|input| input.modifiers.command);
+
+        if control && pressed_once(ctx, egui::Key::O) {
+            self.pick_rom();
+        }
+
+        if control
+            && pressed_once(ctx, egui::Key::W)
+            && let Err(error) = self.close_rom()
+        {
+            self.report_error(error.to_string());
+        }
+
+        if control && pressed_once(ctx, egui::Key::Q) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        self.handle_shortcuts(ctx);
+
+        if self.session.is_some() && !self.faulted {
+            if let Some(session) = &mut self.session {
+                session.emulator.set_buttons(if control {
+                    Buttons::default()
+                } else {
+                    read_keyboard(ctx)
+                });
+            }
+
+            if let Err(error) = self.advance_emulation() {
+                self.faulted = true;
+
+                self.report_error(format!("Emulation stopped: {error}"));
+
+                if let Some(session) = &mut self.session {
+                    session.emulator.set_audio_enabled(false);
+                }
+
+                self.reset_timing();
+            }
+
+            self.update_audio();
+            self.update_texture();
+        }
+
         self.update_saves();
-        self.update_texture();
+
+        self.draw_toolbar(ctx);
+        self.draw_errors(ctx);
         self.draw_display(ctx);
 
-        // Request continued updates while emulation is running.
-        ctx.request_repaint();
+        if self.session.is_some() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Provides a final best-effort persistence attempt if
+/// the application is dropped with an active cartridge.
+impl Drop for ZeroGbApp {
+    fn drop(&mut self) {
+        if let Err(error) = self.flush_session() {
+            eprintln!("Shutdown save failed: {error}");
+        }
     }
 }
 
