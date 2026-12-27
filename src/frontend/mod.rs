@@ -11,6 +11,9 @@ pub use app::run_ui;
 #[cfg(feature = "desktop-ui")]
 mod session;
 
+#[cfg(feature = "desktop-ui")]
+mod interface;
+
 use std::error::Error;
 use std::time::{Duration, Instant};
 use zerogb::save::SaveFile;

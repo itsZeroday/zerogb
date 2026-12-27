@@ -12,6 +12,7 @@ use zerogb::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use zerogb::{AUDIO_BUFFER_CAPACITY, StereoSample};
 
 use super::audio::AudioPlayer;
+use super::interface::{self, HelpPage, MenuAction, MenuState};
 use super::pacing::FramePacer;
 use super::session::GameSession;
 
@@ -64,11 +65,14 @@ struct ZeroGbApp {
 
     error_message: Option<String>,
     faulted: bool,
+
+    recent_roms: Vec<PathBuf>,
+    help_page: Option<HelpPage>,
 }
 
 impl ZeroGbApp {
     fn new(cc: &eframe::CreationContext<'_>, initial_rom: Option<&Path>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        interface::apply_theme(&cc.egui_ctx);
 
         let image = egui::ColorImage::filled([SCREEN_WIDTH, SCREEN_HEIGHT], egui::Color32::BLACK);
 
@@ -99,6 +103,8 @@ impl ZeroGbApp {
 
             error_message: None,
             faulted: false,
+            recent_roms: Vec::new(),
+            help_page: None,
         };
 
         if let Some(path) = initial_rom
@@ -196,6 +202,8 @@ impl ZeroGbApp {
 
         self.error_message = None;
 
+        interface::remember_recent(&mut self.recent_roms, path);
+
         self.reset_timing();
 
         Ok(())
@@ -258,62 +266,40 @@ impl ZeroGbApp {
         }
     }
 
-    /// Processes emulation keyboard shortcuts.
+    /// Converts keyboard shortcuts into application commands.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.session.is_none() || self.faulted {
-            return;
-        }
+        let control = ctx.input(|input| input.modifiers.command);
 
-        if pressed_once(ctx, egui::Key::F1) {
-            if let Some(session) = &self.session {
-                super::print_diagnostics(&session.emulator);
+        let action = if control {
+            if pressed_once(ctx, egui::Key::O) {
+                Some(MenuAction::OpenRom)
+            } else if pressed_once(ctx, egui::Key::W) {
+                Some(MenuAction::CloseRom)
+            } else if pressed_once(ctx, egui::Key::Q) {
+                Some(MenuAction::Exit)
+            } else {
+                None
             }
+        } else if self.session.is_none() {
+            None
+        } else if pressed_once(ctx, egui::Key::F1) {
+            Some(MenuAction::Diagnostics)
+        } else if pressed_once(ctx, egui::Key::F2) {
+            Some(MenuAction::ToggleMute)
+        } else if pressed_once(ctx, egui::Key::F3) {
+            Some(MenuAction::VolumeDown)
+        } else if pressed_once(ctx, egui::Key::F4) {
+            Some(MenuAction::VolumeUp)
+        } else if pressed_once(ctx, egui::Key::Tab) {
+            Some(MenuAction::ToggleFastForward)
+        } else if pressed_once(ctx, egui::Key::F5) {
+            Some(MenuAction::SelectFastSpeed(self.fast_speed.next_fast()))
+        } else {
+            None
+        };
 
-            println!("Emulation Speed: {}x", self.current_speed().multiplier());
-
-            if let Some(player) = &self.audio_player {
-                player.print_diagnostics();
-            }
-        }
-
-        if let Some(player) = &self.audio_player {
-            if pressed_once(ctx, egui::Key::F2) {
-                player.toggle_mute();
-            }
-
-            if pressed_once(ctx, egui::Key::F3) {
-                player.adjust_volume(-1);
-            }
-
-            if pressed_once(ctx, egui::Key::F4) {
-                player.adjust_volume(1);
-            }
-        }
-
-        let previous_speed = self.current_speed();
-
-        if pressed_once(ctx, egui::Key::Tab) {
-            self.fast_forward = !self.fast_forward;
-        }
-
-        if pressed_once(ctx, egui::Key::F5) {
-            self.fast_speed = self.fast_speed.next_fast();
-        }
-
-        let current_speed = self.current_speed();
-
-        if previous_speed != current_speed {
-            self.pacer.set_speed(current_speed);
-
-            if let Some(session) = &mut self.session {
-                session.emulator.set_run_speed(current_speed);
-
-                session
-                    .emulator
-                    .set_audio_enabled(!self.fast_forward && self.audio_player.is_some());
-            }
-
-            self.reset_timing();
+        if let Some(action) = action {
+            self.handle_menu_action(ctx, action);
         }
     }
 
@@ -409,48 +395,6 @@ impl ZeroGbApp {
         }
     }
 
-    /// Displays the initial application toolbar.
-    fn draw_toolbar(&mut self, ctx: &egui::Context) {
-        let mut open_requested = false;
-        let mut close_requested = false;
-
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Open ROM").clicked() {
-                    open_requested = true;
-                }
-
-                if ui
-                    .add_enabled(self.session.is_some(), egui::Button::new("Close ROM"))
-                    .clicked()
-                {
-                    close_requested = true;
-                }
-
-                ui.separator();
-
-                if let Some(session) = &self.session {
-                    ui.label(session.title())
-                        .on_hover_text(session.rom_path.display().to_string());
-
-                    ui.separator();
-
-                    ui.label(format!("{}x", self.current_speed().multiplier()));
-                } else {
-                    ui.label("No cartridge loaded");
-                }
-            });
-        });
-
-        if close_requested && let Err(error) = self.close_rom() {
-            self.report_error(error.to_string());
-        }
-
-        if open_requested {
-            self.pick_rom();
-        }
-    }
-
     /// Displays error messages without crashing the UI.
     fn draw_errors(&mut self, ctx: &egui::Context) {
         if let Some(message) = &self.error_message {
@@ -532,12 +476,145 @@ impl ZeroGbApp {
             ctx.request_repaint();
         }
     }
+
+    /// Produces the read-only state used by the menus.
+    fn menu_state(&self) -> MenuState<'_> {
+        MenuState {
+            title: self.session.as_ref().map(GameSession::title),
+
+            recent_roms: &self.recent_roms,
+
+            rom_path: self
+                .session
+                .as_ref()
+                .map(|session| session.rom_path.as_path()),
+
+            current_speed: self.current_speed(),
+            fast_speed: self.fast_speed,
+            fast_forward: self.fast_forward,
+
+            audio_available: self.audio_player.is_some(),
+            faulted: self.faulted,
+        }
+    }
+
+    /// Updates host emulation speed and audio behavior.
+    fn set_speed_controls(&mut self, fast_forward: bool, fast_speed: RunSpeed) {
+        if self.session.is_none() || self.faulted {
+            return;
+        }
+
+        let previous_speed = self.current_speed();
+
+        self.fast_forward = fast_forward;
+        self.fast_speed = fast_speed;
+
+        let current_speed = self.current_speed();
+
+        if previous_speed == current_speed {
+            return;
+        }
+
+        self.pacer.set_speed(current_speed);
+
+        if let Some(session) = &mut self.session {
+            session.emulator.set_run_speed(current_speed);
+
+            session
+                .emulator
+                .set_audio_enabled(!self.fast_forward && self.audio_player.is_some());
+        }
+
+        self.reset_timing();
+
+        println!("Emulation Speed: {}x", current_speed.multiplier());
+    }
+
+    /// Executes commands requested by the desktop interface.
+    fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        // Close menu popups before carrying out an action.
+        egui::Popup::close_all(ctx);
+
+        // Return keyboard focus from the interface to the game.
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+
+        match action {
+            MenuAction::OpenRom => {
+                self.pick_rom();
+            }
+
+            MenuAction::OpenRecent(path) => {
+                if let Err(error) = self.open_rom(&path) {
+                    self.report_error(error.to_string());
+                }
+
+                self.reset_timing();
+            }
+
+            MenuAction::CloseRom => {
+                if let Err(error) = self.close_rom() {
+                    self.report_error(error.to_string());
+                }
+            }
+
+            MenuAction::Exit => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+
+            MenuAction::ToggleFastForward => {
+                self.set_speed_controls(!self.fast_forward, self.fast_speed);
+            }
+
+            MenuAction::SelectFastSpeed(speed) => {
+                self.set_speed_controls(self.fast_forward, speed);
+            }
+
+            MenuAction::ToggleMute => {
+                if let Some(player) = &self.audio_player {
+                    player.toggle_mute();
+                }
+            }
+
+            MenuAction::VolumeDown => {
+                if let Some(player) = &self.audio_player {
+                    player.adjust_volume(-1);
+                }
+            }
+
+            MenuAction::VolumeUp => {
+                if let Some(player) = &self.audio_player {
+                    player.adjust_volume(1);
+                }
+            }
+
+            MenuAction::Diagnostics => {
+                if let Some(session) = &self.session {
+                    super::print_diagnostics(&session.emulator);
+
+                    println!("Emulation Speed: {}x", self.current_speed().multiplier());
+
+                    println!("Selected Speed: {}x", self.fast_speed.multiplier());
+
+                    if let Some(player) = &self.audio_player {
+                        player.print_diagnostics();
+                    }
+                }
+            }
+
+            MenuAction::ShowHelp(page) => {
+                self.help_page = Some(page);
+            }
+        }
+    }
 }
 
 impl eframe::App for ZeroGbApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Prevent normal window closure when cartridge
-        // persistence fails.
+        // Protect unsaved cartridge state during shutdown.
         if ctx.input(|input| input.viewport().close_requested()) {
             match self.close_rom() {
                 Ok(()) => return,
@@ -550,32 +627,45 @@ impl eframe::App for ZeroGbApp {
             }
         }
 
+        // Release retained widget focus during gameplay.
+        if self.session.is_some() && self.help_page.is_none() && !egui::Popup::is_any_open(ctx) {
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+        }
+
+        // Draw the application menus and execute any
+        // requested command.
+        let action = interface::draw_menu_bar(ctx, &self.menu_state());
+
+        let menu_action = action.is_some();
+
+        if let Some(action) = action {
+            self.handle_menu_action(ctx, action);
+        }
+
+        // Prevent menu navigation from becoming
+        // unintended Game Boy input.
+        let interface_active = egui::Popup::is_any_open(ctx) || self.help_page.is_some();
+
+        if !interface_active && !menu_action {
+            self.handle_shortcuts(ctx);
+        }
+
         let control = ctx.input(|input| input.modifiers.command);
 
-        if control && pressed_once(ctx, egui::Key::O) {
-            self.pick_rom();
-        }
-
-        if control
-            && pressed_once(ctx, egui::Key::W)
-            && let Err(error) = self.close_rom()
-        {
-            self.report_error(error.to_string());
-        }
-
-        if control && pressed_once(ctx, egui::Key::Q) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-
-        self.handle_shortcuts(ctx);
-
+        // Advance the active cartridge.
         if self.session.is_some() && !self.faulted {
             if let Some(session) = &mut self.session {
-                session.emulator.set_buttons(if control {
-                    Buttons::default()
-                } else {
-                    read_keyboard(ctx)
-                });
+                session
+                    .emulator
+                    .set_buttons(if control || interface_active || menu_action {
+                        Buttons::default()
+                    } else {
+                        read_keyboard(ctx)
+                    });
             }
 
             if let Err(error) = self.advance_emulation() {
@@ -596,9 +686,13 @@ impl eframe::App for ZeroGbApp {
 
         self.update_saves();
 
-        self.draw_toolbar(ctx);
+        // Panels must be drawn before the central display.
+        interface::draw_status_bar(ctx, &self.menu_state());
+
         self.draw_errors(ctx);
         self.draw_display(ctx);
+
+        interface::draw_help(ctx, &mut self.help_page);
 
         if self.session.is_some() {
             ctx.request_repaint();
