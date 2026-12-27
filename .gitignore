@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+/saves/
+/saves-*/
 
 # Game ROMs
 *.gb
@@ -10,6 +12,8 @@
 *.sav
 *.srm
 *.rtc
+*.ppm
+*.png
 
 # Local firmware
 /roms/
