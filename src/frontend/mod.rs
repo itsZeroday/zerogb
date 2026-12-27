@@ -86,28 +86,32 @@ pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), 
         // Print diagnostics once per F1 keypress.
         if window.is_key_pressed(Key::F1, minifb::KeyRepeat::No) {
             print_diagnostics(emulator);
+            // Print diagnostics once per F1 keypress.
+            if window.is_key_pressed(Key::F1, minifb::KeyRepeat::No) {
+                print_diagnostics(emulator);
+
+                println!();
+                println!("Emulation Speed");
+                println!("--------------------------------");
+                println!("Fast-forward:    {}", fast_forward);
+
+                println!(
+                    "Current Speed:   {}x",
+                    if fast_forward {
+                        fast_speed.multiplier()
+                    } else {
+                        1
+                    }
+                );
+
+                println!("Selected Speed:  {}x", fast_speed.multiplier());
+            }
 
             if let Some(player) = &audio_player {
                 player.print_diagnostics();
             }
         }
 
-        println!();
-        println!("Emulation Speed");
-        println!("--------------------------------");
-
-        println!("Fast-forward:    {}", fast_forward,);
-
-        println!(
-            "Current Speed:   {}x",
-            if fast_forward {
-                fast_speed.multiplier()
-            } else {
-                1
-            },
-        );
-
-        println!("Selected Speed:  {}x", fast_speed.multiplier(),);
 
         // Handle frontend audio controls.
         if let Some(player) = &audio_player {
