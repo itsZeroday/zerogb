@@ -3,7 +3,8 @@
 mod pacing;
 
 use std::error::Error;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use zerogb::save::SaveFile;
 
 use minifb::{Key, Scale, ScaleMode, Window, WindowOptions};
 
@@ -14,8 +15,11 @@ use pacing::FramePacer;
 
 use zerogb::joypad::{Button, Buttons};
 
+const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Runs the emulator inside a native desktop window.
-pub fn run(emulator: &mut Emulator) -> Result<(), Box<dyn Error>> {
+/// Runs the emulator inside a native desktop window.
+pub fn run(emulator: &mut Emulator, save_file: Option<&SaveFile>) -> Result<(), Box<dyn Error>> {
     let mut window = Window::new(
         "ZeroGB",
         SCREEN_WIDTH,
@@ -32,6 +36,7 @@ pub fn run(emulator: &mut Emulator) -> Result<(), Box<dyn Error>> {
 
     let mut pacer = FramePacer::new();
     let mut previous_time = Instant::now();
+    let mut last_save_check = Instant::now();
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         let now = Instant::now();
@@ -71,6 +76,27 @@ pub fn run(emulator: &mut Emulator) -> Result<(), Box<dyn Error>> {
             }
 
             pacer.consume(advanced);
+        }
+
+        // Periodically persist modified cartridge RAM.
+        if last_save_check.elapsed() >= SAVE_INTERVAL {
+            last_save_check = Instant::now();
+
+            if let Some(save_file) = save_file {
+                match emulator.flush_save(save_file) {
+                    Ok(true) => {
+                        println!("Game saved: {}", save_file.path().display());
+                    }
+
+                    Ok(false) => {
+                        // Cartridge RAM has not changed.
+                    }
+
+                    Err(error) => {
+                        eprintln!("Automatic save failed: {error}");
+                    }
+                }
+            }
         }
 
         let framebuffer = emulator.bus().ppu().framebuffer();

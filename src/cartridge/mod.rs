@@ -56,6 +56,8 @@ pub enum CartridgeError {
     UnsupportedRomSize(u8),
     UnsupportedRamSize(u8),
     RomSizeMismatch { declared: usize, actual: usize },
+    SaveRamUnavailable,
+    SaveRamSizeMismatch { expected: usize, actual: usize },
 }
 
 impl std::fmt::Display for CartridgeError {
@@ -68,17 +70,32 @@ impl std::fmt::Display for CartridgeError {
                     expected, actual
                 )
             }
+
             Self::UnsupportedRomSize(value) => {
                 write!(f, "Unsupported ROM size code: {:#04X}", value)
             }
+
             Self::UnsupportedRamSize(value) => {
                 write!(f, "Unsupported RAM size code: {:#04X}", value)
             }
+
             Self::RomSizeMismatch { declared, actual } => {
                 write!(
                     f,
                     "ROM size mismatch: header declares {} bytes, file contains {} bytes",
                     declared, actual
+                )
+            }
+
+            Self::SaveRamUnavailable => {
+                write!(f, "Cartridge has no supported battery-backed RAM")
+            }
+
+            Self::SaveRamSizeMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "Save RAM size mismatch: expected {} bytes, got {}",
+                    expected, actual
                 )
             }
         }
@@ -247,6 +264,53 @@ impl Cartridge {
         if let Some(controller) = &mut self.mbc3 {
             controller.write_byte(address, value);
         }
+    }
+
+    /// Returns battery-backed external RAM, if available.
+    pub fn battery_ram(&self) -> Option<&[u8]> {
+        if !matches!(self.rom[0x0147], 0x10 | 0x13) {
+            return None;
+        }
+
+        let ram = self.mbc3.as_ref()?.ram();
+
+        if ram.is_empty() { None } else { Some(ram) }
+    }
+
+    /// Returns whether battery-backed RAM requires saving.
+    pub fn battery_ram_dirty(&self) -> bool {
+        self.battery_ram().is_some() && self.mbc3.as_ref().is_some_and(Mbc3::ram_dirty)
+    }
+
+    /// Marks battery-backed RAM as successfully saved.
+    pub(crate) fn mark_battery_ram_clean(&mut self) {
+        if let Some(controller) = &mut self.mbc3 {
+            controller.mark_ram_clean();
+        }
+    }
+
+    /// Restores battery-backed RAM from a raw save image.
+    pub fn restore_battery_ram(&mut self, data: &[u8]) -> Result<(), CartridgeError> {
+        let expected = self
+            .battery_ram()
+            .ok_or(CartridgeError::SaveRamUnavailable)?
+            .len();
+
+        if data.len() != expected {
+            return Err(CartridgeError::SaveRamSizeMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+
+        let controller = self
+            .mbc3
+            .as_mut()
+            .ok_or(CartridgeError::SaveRamUnavailable)?;
+
+        controller.restore_ram(data);
+
+        Ok(())
     }
 }
 
@@ -684,5 +748,102 @@ mod tests {
         cartridge.write_byte(0x4000, 0x00);
 
         assert_eq!(cartridge.read_byte(0xA000), 0x42);
+    }
+    #[test]
+    fn battery_ram_tracks_modified_contents() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        assert!(!cartridge.battery_ram_dirty());
+
+        // Enable external cartridge RAM.
+        cartridge.write_byte(0x0000, 0x0A);
+
+        // Modify cartridge RAM.
+        cartridge.write_byte(0xA000, 0x42);
+
+        assert!(cartridge.battery_ram_dirty());
+
+        cartridge.mark_battery_ram_clean();
+
+        assert!(!cartridge.battery_ram_dirty());
+
+        // Writing an identical value should not mark RAM dirty.
+        cartridge.write_byte(0xA000, 0x42);
+
+        assert!(!cartridge.battery_ram_dirty());
+
+        cartridge.write_byte(0xA000, 0x99);
+
+        assert!(cartridge.battery_ram_dirty());
+    }
+    #[test]
+    fn restores_all_battery_ram_banks() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        let mut data = vec![0; 32 * 1024];
+
+        for bank in 0..4 {
+            let start = bank * 8192;
+            let end = start + 8192;
+
+            data[start..end].fill((bank + 1) as u8);
+        }
+
+        cartridge.restore_battery_ram(&data).unwrap();
+
+        assert_eq!(cartridge.battery_ram().unwrap(), data.as_slice());
+
+        assert!(!cartridge.battery_ram_dirty());
+
+        cartridge.write_byte(0x0000, 0x0A);
+
+        for bank in 0..4u8 {
+            cartridge.write_byte(0x4000, bank);
+
+            assert_eq!(cartridge.read_byte(0xA000), bank + 1);
+            assert_eq!(cartridge.read_byte(0xBFFF), bank + 1);
+        }
+    }
+    #[test]
+    fn rejects_incorrectly_sized_battery_ram() {
+        let mut cartridge = create_mbc3_test_cartridge();
+
+        let original = cartridge.battery_ram().unwrap().to_vec();
+
+        let invalid = vec![0xFF; 8192];
+
+        let result = cartridge.restore_battery_ram(&invalid);
+
+        assert!(matches!(
+            result,
+            Err(CartridgeError::SaveRamSizeMismatch {
+                expected: 32768,
+                actual: 8192,
+            })
+        ));
+
+        assert_eq!(cartridge.battery_ram().unwrap(), original.as_slice());
+    }
+    #[test]
+    fn non_battery_cartridge_does_not_expose_save_ram() {
+        let cartridge = create_mbc3_test_cartridge();
+
+        let mut rom = cartridge.rom().to_vec();
+
+        // MBC3 + RAM, without a battery.
+        rom[0x0147] = 0x12;
+        rom[0x014D] = calculate_header_checksum(&rom);
+
+        let mut cartridge = Cartridge::new(rom).unwrap();
+
+        assert!(cartridge.battery_ram().is_none());
+        assert!(!cartridge.battery_ram_dirty());
+
+        // Ordinary cartridge RAM should still function.
+        cartridge.write_byte(0x0000, 0x0A);
+        cartridge.write_byte(0xA000, 0x42);
+
+        assert_eq!(cartridge.read_byte(0xA000), 0x42);
+        assert!(!cartridge.battery_ram_dirty());
     }
 }

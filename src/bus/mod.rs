@@ -496,6 +496,11 @@ impl Bus {
         &self.cartridge
     }
 
+    /// Returns mutable cartridge access for emulator coordination.
+    pub(crate) fn cartridge_mut(&mut self) -> &mut Cartridge {
+        &mut self.cartridge
+    }
+
     /// Reads the CGB VRAM bank selection register.
     fn read_vbk(&self) -> u8 {
         if !self.cgb_hardware {

@@ -60,12 +60,61 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     );
 
-    let mut emulator = Emulator::new(cartridge, Model::Cgb);
-
     if graphical {
         #[cfg(feature = "desktop")]
         {
-            return frontend::run(&mut emulator);
+            use std::path::{Path, PathBuf};
+            use zerogb::save::SaveFile;
+
+            let mut cartridge = cartridge;
+
+            let save_file = if cartridge.battery_ram().is_some() {
+                let save = match env::var_os("ZEROGB_SAVE_PATH") {
+                    Some(path) => SaveFile::new(PathBuf::from(path))?,
+
+                    None => {
+                        let directory = env::var_os("ZEROGB_SAVE_DIR")
+                            .map_or_else(|| PathBuf::from("saves"), PathBuf::from);
+
+                        SaveFile::for_rom(Path::new(rom_path), cartridge.rom(), &directory)?
+                    }
+                };
+
+                // Prevent accidentally using the ROM itself
+                // as the save destination.
+                if let Ok(existing_path) = fs::canonicalize(save.path())
+                    && existing_path == fs::canonicalize(rom_path)?
+                {
+                    return Err("Save path cannot be the ROM path".into());
+                }
+
+                println!("Save File:     {}", save.path().display());
+
+                if save.load(&mut cartridge)? {
+                    println!("Save Status:   Loaded");
+                } else {
+                    println!("Save Status:   No existing save");
+                }
+
+                Some(save)
+            } else {
+                println!("Save Status:   No battery-backed RAM");
+
+                None
+            };
+
+            let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+            frontend::run(&mut emulator, save_file.as_ref())?;
+
+            // Persist any remaining changes on normal shutdown.
+            if let Some(save) = save_file.as_ref()
+                && emulator.flush_save(save)?
+            {
+                println!("Game saved on shutdown: {}", save.path().display());
+            }
+
+            return Ok(());
         }
 
         #[cfg(not(feature = "desktop"))]
@@ -75,6 +124,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .into());
         }
     }
+
+    // Preserve the existing headless execution path.
+    let mut emulator = Emulator::new(cartridge, Model::Cgb);
 
     println!("\nCartridge Entry Point");
     println!("--------------------------------");

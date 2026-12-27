@@ -9,6 +9,7 @@ pub(super) struct Mbc3 {
     ram_selection: u8,
     ram_enabled: bool,
     ram: Vec<u8>,
+    ram_dirty: bool,
 }
 
 impl Mbc3 {
@@ -19,6 +20,7 @@ impl Mbc3 {
             ram_selection: 0,
             ram_enabled: false,
             ram: vec![0; ram_size.min(MAX_RAM_SIZE)],
+            ram_dirty: false,
         }
     }
 
@@ -132,8 +134,33 @@ impl Mbc3 {
             return;
         };
 
-        if let Some(byte) = self.ram.get_mut(offset) {
+        if let Some(byte) = self.ram.get_mut(offset)
+            && *byte != value
+        {
             *byte = value;
+            self.ram_dirty = true;
         }
+    }
+
+    /// Returns the complete external RAM contents.
+    pub(super) fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+
+    /// Returns whether external RAM has been modified.
+    pub(super) fn ram_dirty(&self) -> bool {
+        self.ram_dirty
+    }
+
+    /// Marks the current external RAM contents as saved.
+    pub(super) fn mark_ram_clean(&mut self) {
+        self.ram_dirty = false;
+    }
+
+    /// Restores previously validated external RAM contents.
+    pub(super) fn restore_ram(&mut self, data: &[u8]) {
+        self.ram.copy_from_slice(data);
+
+        self.ram_dirty = false;
     }
 }

@@ -7,6 +7,7 @@ use crate::cpu::StepKind;
 use crate::cpu::error::CpuError;
 use crate::joypad::Buttons;
 use crate::model::Model;
+use crate::save::SaveFile;
 
 /// Coordinates the Game Boy's hardware components.
 #[derive(Debug)]
@@ -104,6 +105,11 @@ impl Emulator {
         }
 
         result
+    }
+
+    /// Persists modified battery-backed cartridge RAM.
+    pub fn flush_save(&mut self, save_file: &SaveFile) -> std::io::Result<bool> {
+        save_file.flush(self.bus.cartridge_mut())
     }
 }
 
