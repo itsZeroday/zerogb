@@ -1,4 +1,5 @@
 mod mbc3;
+mod rtc;
 
 use mbc3::Mbc3;
 
@@ -212,11 +213,17 @@ impl Cartridge {
         let header = CartridgeHeader::parse(&rom)?;
 
         let mbc3 = match rom[0x0147] {
-            // MBC3 variants without external RAM.
-            0x0F | 0x11 => Some(Mbc3::new(0)),
+            // MBC3 + RTC + battery.
+            0x0F => Some(Mbc3::new(0, true)),
 
-            // MBC3 variants with external RAM.
-            0x10 | 0x12 | 0x13 => Some(Mbc3::new(header.ram_size)),
+            // MBC3 + RTC + RAM + battery.
+            0x10 => Some(Mbc3::new(header.ram_size, true)),
+
+            // MBC3 without external RAM or RTC.
+            0x11 => Some(Mbc3::new(0, false)),
+
+            // MBC3 with external RAM but without RTC.
+            0x12 | 0x13 => Some(Mbc3::new(header.ram_size, false)),
 
             // ROM-only and other unimplemented controllers.
             _ => None,
@@ -243,6 +250,12 @@ impl Cartridge {
         match &self.mbc3 {
             Some(controller) => controller.selected_rom_bank(),
             None => 1,
+        }
+    }
+    /// Advances any real-time clock present in the cartridge.
+    pub(crate) fn advance_rtc(&mut self, dots: u32) {
+        if let Some(controller) = &mut self.mbc3 {
+            controller.advance_rtc(dots);
         }
     }
 
@@ -845,5 +858,69 @@ mod tests {
 
         assert_eq!(cartridge.read_byte(0xA000), 0x42);
         assert!(!cartridge.battery_ram_dirty());
+    }
+    #[test]
+    fn mbc3_routes_rtc_registers() {
+        let mut rom = create_mbc3_test_cartridge().rom().to_vec();
+
+        // MBC3 + RAM + battery + RTC.
+        rom[0x0147] = 0x10;
+        rom[0x014D] = calculate_header_checksum(&rom);
+
+        let mut cartridge = Cartridge::new(rom).unwrap();
+
+        cartridge.write_byte(0x4000, 0x08);
+
+        // RTC access is initially disabled.
+        assert_eq!(cartridge.read_byte(0xA000), 0xFF);
+
+        cartridge.write_byte(0x0000, 0x0A);
+
+        cartridge.write_byte(0xA000, 42);
+
+        cartridge.write_byte(0x6000, 0);
+        cartridge.write_byte(0x6000, 1);
+
+        assert_eq!(cartridge.read_byte(0xA000), 42);
+        assert_eq!(cartridge.read_byte(0xBFFF), 42);
+
+        cartridge.advance_rtc(4_194_304);
+
+        // The latched snapshot remains unchanged.
+        assert_eq!(cartridge.read_byte(0xA000), 42);
+
+        cartridge.write_byte(0x6000, 0);
+        cartridge.write_byte(0x6000, 1);
+
+        assert_eq!(cartridge.read_byte(0xA000), 43);
+
+        // Disable RAM and RTC access.
+        cartridge.write_byte(0x0000, 0);
+
+        assert_eq!(cartridge.read_byte(0xA000), 0xFF);
+    }
+
+    #[test]
+    fn mbc3_rtc_works_without_external_ram() {
+        let mut rom = create_mbc3_test_cartridge().rom().to_vec();
+
+        // MBC3 + RTC + battery, without RAM.
+        rom[0x0147] = 0x0F;
+        rom[0x0149] = 0x00;
+        rom[0x014D] = calculate_header_checksum(&rom);
+
+        let mut cartridge = Cartridge::new(rom).unwrap();
+
+        assert!(cartridge.battery_ram().is_none());
+
+        cartridge.write_byte(0x0000, 0x0A);
+        cartridge.write_byte(0x4000, 0x08);
+
+        cartridge.write_byte(0xA000, 30);
+
+        cartridge.write_byte(0x6000, 0);
+        cartridge.write_byte(0x6000, 1);
+
+        assert_eq!(cartridge.read_byte(0xA000), 30);
     }
 }

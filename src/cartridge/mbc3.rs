@@ -1,3 +1,5 @@
+use super::rtc::Rtc;
+
 const ROM_BANK_SIZE: usize = 16 * 1024;
 const RAM_BANK_SIZE: usize = 8 * 1024;
 const MAX_RAM_SIZE: usize = 32 * 1024;
@@ -10,23 +12,33 @@ pub(super) struct Mbc3 {
     ram_enabled: bool,
     ram: Vec<u8>,
     ram_dirty: bool,
+    rtc: Option<Rtc>,
 }
 
 impl Mbc3 {
     /// Creates an MBC3 controller in its initial hardware state.
-    pub(super) fn new(ram_size: usize) -> Self {
+    pub(super) fn new(ram_size: usize, has_rtc: bool) -> Self {
         Self {
             rom_bank: 1,
             ram_selection: 0,
             ram_enabled: false,
             ram: vec![0; ram_size.min(MAX_RAM_SIZE)],
             ram_dirty: false,
+
+            rtc: has_rtc.then(Rtc::new),
         }
     }
 
     /// Returns the selected ROM bank register.
     pub(super) fn selected_rom_bank(&self) -> u8 {
         self.rom_bank
+    }
+
+    /// Advances the cartridge's real-time clock.
+    pub(super) fn advance_rtc(&mut self, dots: u32) {
+        if let Some(rtc) = &mut self.rtc {
+            rtc.advance_dots(dots);
+        }
     }
 
     /// Reads a byte from the cartridge address space.
@@ -82,8 +94,11 @@ impl Mbc3 {
             }
 
             // RTC latch operation.
-            // RTC functionality will be implemented later.
-            0x6000..=0x7FFF => {}
+            0x6000..=0x7FFF => {
+                if let Some(rtc) = &mut self.rtc {
+                    rtc.write_latch(value);
+                }
+            }
 
             // External cartridge RAM.
             0xA000..=0xBFFF => {
@@ -120,16 +135,39 @@ impl Mbc3 {
         Some(bank * RAM_BANK_SIZE + usize::from(address - 0xA000))
     }
 
-    /// Reads external cartridge RAM.
+    /// Reads external cartridge RAM or RTC registers.
     fn read_ram(&self, address: u16) -> u8 {
+        if !self.ram_enabled {
+            return 0xFF;
+        }
+
+        if (0x08..=0x0C).contains(&self.ram_selection) {
+            return self
+                .rtc
+                .as_ref()
+                .map_or(0xFF, |rtc| rtc.read_register(self.ram_selection));
+        }
+
         self.ram_offset(address)
             .and_then(|offset| self.ram.get(offset))
             .copied()
             .unwrap_or(0xFF)
     }
 
-    /// Writes external cartridge RAM.
+    /// Writes external cartridge RAM or RTC registers.
     fn write_ram(&mut self, address: u16, value: u8) {
+        if !self.ram_enabled {
+            return;
+        }
+
+        if (0x08..=0x0C).contains(&self.ram_selection) {
+            if let Some(rtc) = &mut self.rtc {
+                rtc.write_register(self.ram_selection, value);
+            }
+
+            return;
+        }
+
         let Some(offset) = self.ram_offset(address) else {
             return;
         };
@@ -141,7 +179,6 @@ impl Mbc3 {
             self.ram_dirty = true;
         }
     }
-
     /// Returns the complete external RAM contents.
     pub(super) fn ram(&self) -> &[u8] {
         &self.ram

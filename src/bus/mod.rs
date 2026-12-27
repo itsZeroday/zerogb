@@ -230,6 +230,9 @@ impl Bus {
             return;
         }
 
+        // Cartridge RTC operates independently of CPU speed.
+        self.cartridge.advance_rtc(dots);
+
         // OAM DMA operates using CPU T-cycles.
         self.advance_oam_dma(cycles);
 
@@ -2602,5 +2605,55 @@ mod tests {
 
         // Echo RAM is independent in flat memory mode.
         assert_eq!(bus.read_byte(0xF000), 0);
+    }
+
+    #[test]
+    fn rtc_advances_independently_of_cpu_speed() {
+        let mut rom = vec![0; 32 * 1024];
+
+        rom[0x0143] = 0xC0;
+        rom[0x0147] = 0x10;
+        rom[0x0148] = 0x00;
+        rom[0x0149] = 0x03;
+
+        let mut checksum = 0u8;
+
+        for &byte in &rom[0x0134..=0x014C] {
+            checksum = checksum.wrapping_sub(byte).wrapping_sub(1);
+        }
+
+        rom[0x014D] = checksum;
+
+        let cartridge = Cartridge::new(rom).unwrap();
+        let mut bus = Bus::with_model(cartridge, Model::Cgb);
+
+        // Disable LCD rendering for this timing test.
+        bus.write_byte(0xFF40, 0);
+
+        // Enable the RTC and select seconds.
+        bus.write_byte(0x0000, 0x0A);
+        bus.write_byte(0x4000, 0x08);
+
+        // Advance one second at normal CPU speed.
+        bus.advance_hardware(4_194_304);
+
+        bus.write_byte(0x6000, 0);
+        bus.write_byte(0x6000, 1);
+
+        assert_eq!(bus.read_byte(0xA000), 1);
+
+        // Switch to CGB double-speed mode.
+        bus.write_byte(0xFF4D, 1);
+
+        assert!(bus.complete_stop());
+        assert_eq!(bus.cpu_speed(), CpuSpeed::Double);
+
+        // Advance one second at double CPU speed.
+        bus.advance_hardware(8_388_608);
+
+        bus.write_byte(0x6000, 0);
+        bus.write_byte(0x6000, 1);
+
+        assert_eq!(bus.read_byte(0xA000), 2);
     }
 }
