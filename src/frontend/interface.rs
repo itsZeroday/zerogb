@@ -546,8 +546,36 @@ pub(super) fn draw_empty_state(ui: &mut egui::Ui) -> bool {
     let file_hovered = ui.ctx().input(|input| !input.raw.hovered_files.is_empty());
 
     let top_padding = ((ui.available_height() - 140.0) / 2.0).max(0.0);
-
     ui.add_space(top_padding);
+    
+    ui.vertical_centered(|ui| {
+        ui.add_space(12.0);
+
+        let mut title = egui::text::LayoutJob::default();
+
+        title.append(
+            "Zero",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(36.0),
+                color: egui::Color32::from_rgb(229, 229, 237),
+                ..Default::default()
+            },
+        );
+
+        title.append(
+            "GB",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(36.0),
+                color: egui::Color32::from_rgb(187, 175, 210),
+                ..Default::default()
+            },
+        );
+
+        ui.label(title);
+        ui.add_space(12.0);
+    });
 
     ui.vertical_centered(|ui| {
         if file_hovered {
