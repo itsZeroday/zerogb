@@ -85,7 +85,7 @@ struct ZeroGbApp {
     fast_speed: RunSpeed,
     paused: bool,
 
-    save_directory: PathBuf,
+    save_directory_override: Option<PathBuf>,
     save_override: Option<PathBuf>,
 
     // Protect explicit save paths from accidental reuse
@@ -146,8 +146,7 @@ impl ZeroGbApp {
             fast_speed,
             paused: false,
 
-            save_directory: std::env::var_os("ZEROGB_SAVE_DIR")
-                .map_or_else(|| PathBuf::from("saves"), PathBuf::from),
+            save_directory_override: std::env::var_os("ZEROGB_SAVE_DIR").map(PathBuf::from),
 
             save_override: std::env::var_os("ZEROGB_SAVE_PATH").map(PathBuf::from),
 
@@ -250,7 +249,25 @@ impl ZeroGbApp {
         // game's persistent storage.
         self.flush_session()?;
 
-        let session = GameSession::load(path, self.save_override.as_deref(), &self.save_directory)?;
+        let mut session = GameSession::load(path, self.save_override.as_deref(), || {
+            self.configuration
+                .current()
+                .storage
+                .resolve_save_directory(self.save_directory_override.as_deref())
+        })?;
+
+        let uses_configured_directory = self.save_override.is_none()
+            && self.save_directory_override.is_none()
+            && self
+                .configuration
+                .current()
+                .storage
+                .save_directory
+                .is_some();
+
+        if uses_configured_directory {
+            session.protect_save_directory()?;
+        }
 
         // Only replace the old session after the new
         // cartridge has loaded successfully.
@@ -309,10 +326,15 @@ impl ZeroGbApp {
 
         self.reset_timing();
 
-        let selected = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title("Open Game Boy ROM")
-            .add_filter("Game Boy ROM", &["gb", "gbc"])
-            .pick_file();
+            .add_filter("Game Boy ROM", &["gb", "gbc"]);
+
+        if let Some(directory) = self.configuration.current().storage.rom_picker_directory() {
+            dialog = dialog.set_directory(directory);
+        }
+
+        let selected = dialog.pick_file();
 
         if let Some(path) = selected
             && let Err(error) = self.open_rom(&path)

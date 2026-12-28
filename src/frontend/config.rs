@@ -99,6 +99,129 @@ impl Default for AudioSettings {
     }
 }
 
+/// Persistent storage directory preferences.
+///
+/// None preserves the application's default directory behavior.
+/// Custom directories must use absolute paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct StorageSettings {
+    pub(super) rom_directory: Option<PathBuf>,
+    pub(super) save_directory: Option<PathBuf>,
+    pub(super) save_state_directory: Option<PathBuf>,
+    pub(super) script_directory: Option<PathBuf>,
+    pub(super) screenshot_directory: Option<PathBuf>,
+}
+
+impl StorageSettings {
+    /// Resolves the effective battery-save directory.
+    ///
+    /// Environment overrides take precedence over preferences.
+    /// Configured directories must exist and use absolute paths.
+    pub(super) fn resolve_save_directory(
+        &self,
+        environment_override: Option<&Path>,
+    ) -> io::Result<PathBuf> {
+        // Preserve the existing environment override behavior,
+        // including support for relative directories.
+        if let Some(directory) = environment_override {
+            return std::path::absolute(directory);
+        }
+
+        if let Some(directory) = &self.save_directory {
+            if !directory.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Configured save directory must be absolute: {}",
+                        directory.display()
+                    ),
+                ));
+            }
+
+            if directory.to_str().is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Configured save directory must be valid Unicode",
+                ));
+            }
+
+            let metadata = fs::metadata(directory).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Configured save directory unavailable: {}: {error}",
+                        directory.display()
+                    ),
+                )
+            })?;
+
+            if !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Configured save directory is not a directory: {}",
+                        directory.display()
+                    ),
+                ));
+            }
+
+            return Ok(directory.clone());
+        }
+
+        // Preserve the historical working-directory default.
+        std::path::absolute("saves")
+    }
+
+    /// Returns an available starting directory for the ROM picker.
+    ///
+    /// An unavailable preference is retained in configuration,
+    /// but the native picker can use its default location.
+    pub(super) fn rom_picker_directory(&self) -> Option<&Path> {
+        self.rom_directory.as_deref().filter(|directory| {
+            directory.is_absolute() && directory.to_str().is_some() && directory.is_dir()
+        })
+    }
+
+    /// Retains previous preferences when an incoming directory
+    /// cannot be represented in JSON.
+    fn preserve_serializable_paths(&mut self, previous: &Self) {
+        for (name, current, original) in [
+            (
+                "rom_directory",
+                &mut self.rom_directory,
+                &previous.rom_directory,
+            ),
+            (
+                "save_directory",
+                &mut self.save_directory,
+                &previous.save_directory,
+            ),
+            (
+                "save_state_directory",
+                &mut self.save_state_directory,
+                &previous.save_state_directory,
+            ),
+            (
+                "script_directory",
+                &mut self.script_directory,
+                &previous.script_directory,
+            ),
+            (
+                "screenshot_directory",
+                &mut self.screenshot_directory,
+                &previous.screenshot_directory,
+            ),
+        ] {
+            if current.as_ref().is_some_and(|path| path.to_str().is_none()) {
+                eprintln!("Ignoring non-Unicode storage preference: {name}");
+
+                *current = original.clone();
+            }
+        }
+    }
+}
+
 /// Versioned application configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,8 +236,12 @@ pub(super) struct Config {
 
     #[serde(default)]
     pub(super) audio: AudioSettings,
+
     #[serde(default)]
     pub(super) recent_roms: Vec<PathBuf>,
+
+    #[serde(default)]
+    pub(super) storage: StorageSettings,
 }
 
 impl Default for Config {
@@ -127,10 +254,14 @@ impl Default for Config {
             emulation: EmulationSettings::default(),
 
             audio: AudioSettings::default(),
+
             recent_roms: Vec::new(),
+
+            storage: StorageSettings::default(),
         }
     }
 }
+
 impl Config {
     /// Validates configuration compatibility and values.
     fn validate(&self) -> io::Result<()> {
@@ -298,7 +429,11 @@ impl ConfigStore {
     }
 
     /// Records a new configuration if preferences changed.
-    pub(super) fn observe(&mut self, config: Config, now: Instant) {
+    pub(super) fn observe(&mut self, mut config: Config, now: Instant) {
+        config
+            .storage
+            .preserve_serializable_paths(&self.current.storage);
+
         if self.current != config {
             self.current = config;
 
@@ -912,4 +1047,281 @@ mod recent_rom_tests {
             vec![PathBuf::from("game.gbc")]
         );
     }
+
+    #[cfg(test)]
+    mod storage_tests {
+        use super::*;
+
+        #[test]
+        fn storage_directories_are_unconfigured_by_default() {
+            let storage = Config::default().storage;
+
+            assert!(storage.rom_directory.is_none());
+            assert!(storage.save_directory.is_none());
+            assert!(storage.save_state_directory.is_none());
+            assert!(storage.script_directory.is_none());
+            assert!(storage.screenshot_directory.is_none());
+        }
+
+        #[test]
+        fn older_configuration_without_storage_is_supported() {
+            let configuration: Config = serde_json::from_str(r#"{"version":1}"#).unwrap();
+
+            assert_eq!(configuration.storage, StorageSettings::default());
+        }
+
+        #[test]
+        fn missing_storage_fields_use_defaults() {
+            let storage: StorageSettings =
+                serde_json::from_str(r#"{"save_directory":null}"#).unwrap();
+
+            assert_eq!(storage, StorageSettings::default());
+        }
+
+        #[test]
+        fn storage_preferences_survive_serialization() {
+            let directory = tempfile::tempdir().unwrap();
+
+            let mut configuration = Config::default();
+
+            configuration.storage.rom_directory = Some(directory.path().join("roms"));
+
+            configuration.storage.save_directory = Some(directory.path().join("saves"));
+
+            configuration.storage.save_state_directory = Some(directory.path().join("states"));
+
+            configuration.storage.script_directory = Some(directory.path().join("scripts"));
+
+            configuration.storage.screenshot_directory = Some(directory.path().join("screenshots"));
+
+            let encoded = serde_json::to_string(&configuration).unwrap();
+
+            let decoded: Config = serde_json::from_str(&encoded).unwrap();
+
+            assert_eq!(decoded, configuration);
+        }
+
+        #[test]
+        fn unavailable_storage_directories_remain_configured() {
+            let directory = tempfile::tempdir().unwrap();
+
+            let missing = directory.path().join("unavailable");
+            let path = directory.path().join("config.json");
+
+            let mut configuration = Config::default();
+
+            configuration.storage.save_directory = Some(missing.clone());
+
+            configuration.create_new(&path).unwrap();
+
+            let loaded = Config::load(&path).unwrap();
+
+            assert_eq!(loaded.storage.save_directory, Some(missing.clone()));
+
+            assert!(!missing.exists());
+        }
+    }
+
+    #[test]
+    fn resolves_default_save_directory() {
+        let storage = StorageSettings::default();
+
+        assert_eq!(
+            storage.resolve_save_directory(None).unwrap(),
+            std::path::absolute("saves").unwrap()
+        );
+    }
+
+    #[test]
+    fn resolves_configured_save_directory() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let storage = StorageSettings {
+            save_directory: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            storage.resolve_save_directory(None).unwrap(),
+            directory.path()
+        );
+    }
+
+    #[test]
+    fn environment_override_takes_precedence() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let storage = StorageSettings {
+            save_directory: Some(directory.path().join("configured")),
+            ..Default::default()
+        };
+
+        let override_path = directory.path().join("override");
+
+        assert_eq!(
+            storage
+                .resolve_save_directory(Some(&override_path))
+                .unwrap(),
+            override_path
+        );
+
+        assert!(!override_path.exists());
+    }
+
+    #[test]
+    fn rejects_relative_configured_save_directory() {
+        let storage = StorageSettings {
+            save_directory: Some(PathBuf::from("custom-saves")),
+            ..Default::default()
+        };
+
+        let error = storage.resolve_save_directory(None).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn rejects_unavailable_configured_save_directory() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let missing = directory.path().join("missing");
+
+        let storage = StorageSettings {
+            save_directory: Some(missing.clone()),
+            ..Default::default()
+        };
+
+        let error = storage.resolve_save_directory(None).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn rejects_configured_save_directory_that_is_a_file() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let file = directory.path().join("not-a-directory");
+
+        fs::write(&file, b"test").unwrap();
+
+        let storage = StorageSettings {
+            save_directory: Some(file),
+            ..Default::default()
+        };
+
+        let error = storage.resolve_save_directory(None).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn relative_environment_override_is_supported() {
+        let storage = StorageSettings::default();
+
+        let relative = Path::new("custom-saves");
+
+        assert_eq!(
+            storage.resolve_save_directory(Some(relative)).unwrap(),
+            std::path::absolute(relative).unwrap()
+        );
+    }
+}
+#[test]
+fn unconfigured_rom_directory_uses_picker_default() {
+    let storage = StorageSettings::default();
+
+    assert!(storage.rom_picker_directory().is_none());
+}
+
+#[test]
+fn configured_rom_directory_is_used_when_available() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let storage = StorageSettings {
+        rom_directory: Some(directory.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    assert_eq!(storage.rom_picker_directory(), Some(directory.path()));
+}
+
+#[test]
+fn unavailable_rom_directory_uses_picker_default() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let missing = directory.path().join("missing");
+
+    let storage = StorageSettings {
+        rom_directory: Some(missing.clone()),
+        ..Default::default()
+    };
+
+    assert!(storage.rom_picker_directory().is_none());
+
+    // The unavailable preference is not discarded.
+    assert_eq!(storage.rom_directory, Some(missing));
+}
+
+#[test]
+fn relative_rom_directory_uses_picker_default() {
+    let storage = StorageSettings {
+        rom_directory: Some(PathBuf::from("roms")),
+        ..Default::default()
+    };
+
+    assert!(storage.rom_picker_directory().is_none());
+}
+
+#[test]
+fn rom_directory_that_is_a_file_uses_picker_default() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let file = directory.path().join("game.gbc");
+
+    fs::write(&file, b"test").unwrap();
+
+    let storage = StorageSettings {
+        rom_directory: Some(file),
+        ..Default::default()
+    };
+
+    assert!(storage.rom_picker_directory().is_none());
+}
+#[cfg(unix)]
+#[test]
+fn non_unicode_storage_path_does_not_disable_preferences() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let directory = tempfile::tempdir().unwrap();
+
+    let path = directory.path().join("config.json");
+
+    let mut original = Config::default();
+
+    original.storage.save_directory = Some(directory.path().to_path_buf());
+
+    original.create_new(&path).unwrap();
+
+    let mut store = ConfigStore::new(Some(path.clone()), original.clone());
+
+    let mut changed = original.clone();
+
+    changed.audio.volume = 25;
+
+    changed.storage.save_directory = Some(PathBuf::from(OsString::from_vec(vec![0xFF])));
+
+    store.observe(changed, Instant::now());
+
+    assert!(store.flush().unwrap());
+
+    let loaded = Config::load(&path).unwrap();
+
+    assert_eq!(loaded.audio.volume, 25);
+
+    assert_eq!(
+        loaded.storage.save_directory,
+        original.storage.save_directory
+    );
 }

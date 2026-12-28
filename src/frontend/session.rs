@@ -9,11 +9,76 @@ use zerogb::emulator::Emulator;
 use zerogb::model::Model;
 use zerogb::save::SaveFile;
 
+use std::io;
+
+/// Tracks the identity of a configured save directory.
+#[derive(PartialEq, Eq)]
+struct SaveDirectoryGuard {
+    path: PathBuf,
+    canonical_path: PathBuf,
+
+    #[cfg(unix)]
+    device: u64,
+
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl SaveDirectoryGuard {
+    /// Captures the identity of an available directory.
+    fn capture(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::metadata(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Save directory unavailable: {}: {error}", path.display()),
+            )
+        })?;
+
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Save destination is not a directory: {}", path.display()),
+            ));
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+
+            canonical_path: fs::canonicalize(path)?,
+
+            #[cfg(unix)]
+            device: metadata.dev(),
+
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+
+    /// Confirms that the original directory is still available.
+    fn validate(&self) -> io::Result<()> {
+        let current = Self::capture(&self.path)?;
+
+        if &current != self {
+            return Err(io::Error::other(format!(
+                "Save directory identity changed: {}. \
+                 Restore the original storage before saving.",
+                self.path.display()
+            )));
+        }
+
+        Ok(())
+    }
+}
 /// Represents an actively loaded game.
 pub(super) struct GameSession {
     pub(super) emulator: Emulator,
     pub(super) rom_path: PathBuf,
     pub(super) save_file: Option<SaveFile>,
+
+    save_directory_guard: Option<SaveDirectoryGuard>,
 }
 
 impl GameSession {
@@ -21,7 +86,7 @@ impl GameSession {
     pub(super) fn load(
         rom_path: &Path,
         save_override: Option<&Path>,
-        save_directory: &Path,
+        resolve_save_directory: impl FnOnce() -> std::io::Result<PathBuf>,
     ) -> Result<Self, Box<dyn Error>> {
         let rom_data = fs::read(rom_path)?;
 
@@ -29,9 +94,13 @@ impl GameSession {
 
         let save_file = if cartridge.battery_ram().is_some() || cartridge.has_rtc() {
             let save = match save_override {
-                Some(path) => SaveFile::new(path.to_path_buf())?,
+                Some(path) => SaveFile::new(std::path::absolute(path)?)?,
 
-                None => SaveFile::for_rom(rom_path, cartridge.rom(), save_directory)?,
+                None => {
+                    let directory = resolve_save_directory()?;
+
+                    SaveFile::for_rom(rom_path, cartridge.rom(), &directory)?
+                }
             };
 
             // Prevent persistent storage from replacing the ROM.
@@ -87,6 +156,8 @@ impl GameSession {
             emulator,
             rom_path: rom_path.to_path_buf(),
             save_file,
+
+            save_directory_guard: None,
         })
     }
 
@@ -95,8 +166,30 @@ impl GameSession {
         &self.emulator.bus().cartridge().header().title
     }
 
+    /// Protects the configured storage destination for this session.
+    pub(super) fn protect_save_directory(&mut self) -> io::Result<()> {
+        let Some(save_file) = &self.save_file else {
+            return Ok(());
+        };
+
+        let directory = save_file.path().parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Save file has no parent directory",
+            )
+        })?;
+
+        self.save_directory_guard = Some(SaveDirectoryGuard::capture(directory)?);
+
+        Ok(())
+    }
+
     /// Saves persistent cartridge state.
-    pub(super) fn flush(&mut self) -> std::io::Result<()> {
+    pub(super) fn flush(&mut self) -> io::Result<()> {
+        if let Some(guard) = &self.save_directory_guard {
+            guard.validate()?;
+        }
+
         if let Some(save_file) = &self.save_file {
             if self.emulator.flush_save(save_file)? {
                 println!("Game saved: {}", save_file.path().display());
@@ -159,7 +252,8 @@ mod tests {
 
         fs::write(&path, create_test_rom(0x00, 0x00)).unwrap();
 
-        let session = GameSession::load(&path, None, directory.path()).unwrap();
+        let session =
+            GameSession::load(&path, None, || Ok(directory.path().to_path_buf())).unwrap();
 
         assert_eq!(session.title(), "ZEROGB");
         assert_eq!(session.rom_path, path);
@@ -174,7 +268,8 @@ mod tests {
 
         fs::write(&path, create_test_rom(0x13, 0x03)).unwrap();
 
-        let session = GameSession::load(&path, None, directory.path()).unwrap();
+        let session =
+            GameSession::load(&path, None, || Ok(directory.path().to_path_buf())).unwrap();
 
         assert!(session.save_file.is_some());
 
@@ -206,7 +301,8 @@ mod tests {
 
         fs::write(save_file.path(), &data).unwrap();
 
-        let session = GameSession::load(&path, None, directory.path()).unwrap();
+        let session =
+            GameSession::load(&path, None, || Ok(directory.path().to_path_buf())).unwrap();
 
         let cartridge = session.emulator.bus().cartridge();
 
@@ -219,7 +315,7 @@ mod tests {
 
         let path = directory.path().join("missing.gbc");
 
-        assert!(GameSession::load(&path, None, directory.path(),).is_err());
+        assert!(GameSession::load(&path, None, || Ok(directory.path().to_path_buf()),).is_err());
     }
 
     #[test]
@@ -230,7 +326,7 @@ mod tests {
 
         fs::write(&path, [0u8; 16]).unwrap();
 
-        assert!(GameSession::load(&path, None, directory.path(),).is_err());
+        assert!(GameSession::load(&path, None, || Ok(directory.path().to_path_buf()),).is_err());
     }
 
     #[test]
@@ -243,7 +339,9 @@ mod tests {
 
         fs::write(&path, &rom).unwrap();
 
-        assert!(GameSession::load(&path, Some(&path), directory.path(),).is_err());
+        assert!(
+            GameSession::load(&path, Some(&path), || Ok(directory.path().to_path_buf()),).is_err()
+        );
 
         assert_eq!(fs::read(&path).unwrap(), rom);
     }
@@ -256,7 +354,8 @@ mod tests {
 
         fs::write(&path, create_test_rom(0x00, 0x00)).unwrap();
 
-        let mut session = GameSession::load(&path, None, directory.path()).unwrap();
+        let mut session =
+            GameSession::load(&path, None, || Ok(directory.path().to_path_buf())).unwrap();
 
         session.emulator.step().unwrap();
 
@@ -273,5 +372,163 @@ mod tests {
 
         assert_eq!(session.title(), "ZEROGB");
         assert_eq!(session.rom_path, path);
+    }
+
+    #[test]
+    fn rom_without_persistence_skips_directory_resolution() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let path = directory.path().join("test.gbc");
+
+        fs::write(&path, create_test_rom(0x00, 0x00)).unwrap();
+
+        let session = GameSession::load(&path, None, || {
+            panic!("Save directory should not be resolved")
+        })
+        .unwrap();
+
+        assert!(session.save_file.is_none());
+    }
+
+    #[test]
+    fn explicit_save_path_skips_directory_resolution() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let rom_path = directory.path().join("battery.gbc");
+
+        let save_path = directory.path().join("custom.sav");
+
+        fs::write(&rom_path, create_test_rom(0x13, 0x03)).unwrap();
+
+        let session = GameSession::load(&rom_path, Some(&save_path), || {
+            panic!("Explicit save path should bypass directory resolution")
+        })
+        .unwrap();
+
+        assert_eq!(session.save_file.as_ref().unwrap().path(), save_path);
+    }
+
+    #[test]
+    fn changing_save_directory_does_not_redirect_existing_session() {
+        use super::super::config::StorageSettings;
+
+        let directory = tempfile::tempdir().unwrap();
+
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        let rom_path = directory.path().join("battery.gbc");
+
+        fs::write(&rom_path, create_test_rom(0x13, 0x03)).unwrap();
+
+        let mut storage = StorageSettings {
+            save_directory: Some(first.clone()),
+            ..Default::default()
+        };
+
+        let original_session =
+            GameSession::load(&rom_path, None, || storage.resolve_save_directory(None)).unwrap();
+
+        storage.save_directory = Some(second.clone());
+
+        let new_session =
+            GameSession::load(&rom_path, None, || storage.resolve_save_directory(None)).unwrap();
+
+        let original_save = original_session.save_file.as_ref().unwrap();
+
+        let new_save = new_session.save_file.as_ref().unwrap();
+
+        assert_eq!(original_save.path().parent(), Some(first.as_path()));
+
+        assert_eq!(new_save.path().parent(), Some(second.as_path()));
+
+        assert_eq!(
+            original_save.path().file_name(),
+            new_save.path().file_name()
+        );
+
+        assert_ne!(original_save.path(), new_save.path());
+    }
+
+    #[test]
+    fn protected_save_directory_cannot_be_recreated_implicitly() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let saves = directory.path().join("saves");
+        let rom = directory.path().join("battery.gbc");
+
+        fs::create_dir_all(&saves).unwrap();
+
+        fs::write(&rom, create_test_rom(0x13, 0x03)).unwrap();
+
+        let mut session = GameSession::load(&rom, None, || Ok(saves.clone())).unwrap();
+
+        session.protect_save_directory().unwrap();
+
+        fs::remove_dir(&saves).unwrap();
+
+        let error = session.flush().unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+        assert!(!saves.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_save_directory_rejects_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let saves = directory.path().join("saves");
+        let original = directory.path().join("original");
+
+        let rom = directory.path().join("battery.gbc");
+
+        fs::create_dir_all(&saves).unwrap();
+
+        fs::write(&rom, create_test_rom(0x13, 0x03)).unwrap();
+
+        let mut session = GameSession::load(&rom, None, || Ok(saves.clone())).unwrap();
+
+        session.protect_save_directory().unwrap();
+
+        // Keep the original directory alive while replacing
+        // its path with a different directory.
+        fs::rename(&saves, &original).unwrap();
+
+        fs::create_dir_all(&saves).unwrap();
+
+        assert!(session.flush().is_err());
+
+        assert_eq!(fs::read_dir(&saves).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn protected_save_directory_accepts_original_directory_restored() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let saves = directory.path().join("saves");
+        let relocated = directory.path().join("relocated");
+
+        let rom = directory.path().join("battery.gbc");
+
+        fs::create_dir_all(&saves).unwrap();
+
+        fs::write(&rom, create_test_rom(0x13, 0x03)).unwrap();
+
+        let mut session = GameSession::load(&rom, None, || Ok(saves.clone())).unwrap();
+
+        session.protect_save_directory().unwrap();
+
+        fs::rename(&saves, &relocated).unwrap();
+
+        assert!(session.flush().is_err());
+
+        fs::rename(&relocated, &saves).unwrap();
+
+        assert!(session.flush().is_ok());
     }
 }
