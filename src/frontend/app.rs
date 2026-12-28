@@ -19,6 +19,7 @@ use super::interface::{self, HelpPage, MenuAction, MenuState};
 use super::pacing::FramePacer;
 use super::performance::PerformanceMonitor;
 use super::session::GameSession;
+use super::settings::{SettingsAction, SettingsWindow};
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -97,6 +98,7 @@ struct ZeroGbApp {
 
     recent_roms: Vec<PathBuf>,
     help_page: Option<HelpPage>,
+    settings: Option<SettingsWindow>,
 
     integer_scaling: bool,
     fullscreen: bool,
@@ -156,6 +158,7 @@ impl ZeroGbApp {
             faulted: false,
             recent_roms,
             help_page: None,
+            settings: None,
 
             integer_scaling: display_settings.integer_scaling,
             fullscreen: false,
@@ -271,6 +274,12 @@ impl ZeroGbApp {
 
         // Only replace the old session after the new
         // cartridge has loaded successfully.
+        let candidates = session.migration_candidates()?;
+
+        if let Some(source) = Self::choose_save_migration(&candidates)? {
+            session.migrate_discovered_save(&source)?;
+        }
+
         self.session = Some(session);
 
         if self.save_override.is_some() {
@@ -316,6 +325,72 @@ impl ZeroGbApp {
         Ok(())
     }
 
+    /// Requests explicit approval before migrating an existing save.
+    fn choose_save_migration(candidates: &[PathBuf]) -> Result<Option<PathBuf>, Box<dyn Error>> {
+        let Some(first) = candidates.first() else {
+            return Ok(None);
+        };
+
+        let description = if candidates.len() == 1 {
+            format!(
+                "A save matching this ROM was found:\n\n{}\n\n\
+                 Copy its battery RAM and compatible RTC into the new save destination?\n\n\
+                 The original files will remain unchanged.\n\
+                 Select No to continue without migration.",
+                first.display()
+            )
+        } else {
+            format!(
+                "{} saves matching this ROM were found.\n\n\
+                 Select Yes to choose which save to migrate.\n\
+                 Select No to continue without migration.\n\n\
+                 ZeroGB will not automatically select a save.",
+                candidates.len()
+            )
+        };
+
+        let confirmed = rfd::MessageDialog::new()
+            .set_title("Matching Save Found")
+            .set_level(rfd::MessageLevel::Info)
+            .set_description(description)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes;
+
+        if !confirmed {
+            return Ok(None);
+        }
+
+        if candidates.len() == 1 {
+            return Ok(Some(first.clone()));
+        }
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Select Matching Save")
+            .add_filter("Battery Save", &["sav", "srm"]);
+
+        if let Some(directory) = first.parent() {
+            dialog = dialog.set_directory(directory);
+        }
+
+        let Some(selected) = dialog.pick_file() else {
+            return Err("Save migration selection cancelled; ROM not opened".into());
+        };
+
+        let selected = std::fs::canonicalize(selected)?;
+
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.canonicalize().is_ok_and(|path| path == selected))
+            .cloned();
+
+        match candidate {
+            Some(candidate) => Ok(Some(candidate)),
+
+            None => Err("Selected file is not a matching save candidate".into()),
+        }
+    }
+
     /// Opens the operating system's native ROM picker.
     fn pick_rom(&mut self) {
         if let Some(session) = &mut self.session {
@@ -345,6 +420,125 @@ impl ZeroGbApp {
         // Restore audio if the dialog was cancelled
         // or a replacement cartridge failed to load.
         if let Some(session) = &mut self.session {
+            session.emulator.set_audio_enabled(
+                !self.paused && !self.fast_forward && !self.faulted && self.audio_player.is_some(),
+            );
+        }
+
+        self.reset_timing();
+    }
+
+    /// Opens a native import or export dialog for battery RAM.
+    fn pick_battery_save(&mut self, importing: bool) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+
+        if !session.has_battery_save() {
+            return;
+        }
+
+        let filename = session
+            .rom_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map_or_else(
+                || String::from("export.sav"),
+                |stem| format!("{stem}-export.sav"),
+            );
+
+        let directory = session
+            .save_file
+            .as_ref()
+            .and_then(|save| save.path().parent())
+            .filter(|path| path.is_dir())
+            .map(Path::to_path_buf);
+
+        session.emulator.set_buttons(Buttons::default());
+        session.emulator.set_audio_enabled(false);
+
+        self.reset_timing();
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(if importing {
+                "Import Battery Save"
+            } else {
+                "Export Battery Save"
+            })
+            .add_filter("Battery Save", &["sav", "srm"]);
+
+        if let Some(directory) = directory {
+            dialog = dialog.set_directory(directory);
+        }
+
+        let selected = if importing {
+            dialog.pick_file()
+        } else {
+            dialog.set_file_name(filename).save_file()
+        };
+
+        if let Some(mut path) = selected {
+            if importing {
+                let confirmed = rfd::MessageDialog::new()
+                    .set_title("Import Battery Save")
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_description(format!(
+                        "Import battery RAM from {}?\n\n\
+                         Existing progress will be backed up.\n\
+                         The cartridge will restart.\n\
+                         The current RTC will be preserved.\n\n\
+                         Only import saves intended for this ROM.",
+                        path.display()
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+
+                if confirmed && let Some(session) = self.session.as_mut() {
+                    match session.import_battery_save(&path) {
+                        Ok(backup) => {
+                            self.finish_hardware_reset();
+
+                            rfd::MessageDialog::new()
+                                .set_title("Save Imported")
+                                .set_description(format!(
+                                    "Battery save imported successfully.\n\nBackup: {}",
+                                    backup.display()
+                                ))
+                                .show();
+                        }
+
+                        Err(error) => {
+                            self.report_error(format!("Save import failed: {error}"));
+                        }
+                    }
+                }
+            } else if let Some(session) = self.session.as_ref() {
+                if path.extension().is_none() {
+                    path.set_extension("sav");
+                }
+
+                match session.export_battery_save(&path) {
+                    Ok(()) => {
+                        println!("Battery save exported: {}", path.display());
+
+                        rfd::MessageDialog::new()
+                            .set_title("Save Exported")
+                            .set_description(format!(
+                                "Battery save exported successfully.\n\n{}",
+                                path.display()
+                            ))
+                            .show();
+                    }
+
+                    Err(error) => {
+                        self.report_error(format!("Save export failed: {error}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(session) = self.session.as_mut() {
             session.emulator.set_audio_enabled(
                 !self.paused && !self.fast_forward && !self.faulted && self.audio_player.is_some(),
             );
@@ -610,7 +804,7 @@ impl ZeroGbApp {
                     .image(self.texture.id(), destination, uv, egui::Color32::WHITE);
             });
 
-        if open_requested {
+        if open_requested && self.settings.is_none() {
             self.pick_rom();
 
             ctx.request_repaint();
@@ -623,6 +817,12 @@ impl ZeroGbApp {
             title: self.session.as_ref().map(GameSession::title),
 
             recent_roms: &self.recent_roms,
+            settings_open: self.settings.is_some(),
+
+            battery_save_available: self
+                .session
+                .as_ref()
+                .is_some_and(GameSession::has_battery_save),
 
             rom_path: self
                 .session
@@ -706,10 +906,22 @@ impl ZeroGbApp {
                 self.reset_timing();
             }
 
+            MenuAction::ImportBatterySave => {
+                self.pick_battery_save(true);
+            }
+
+            MenuAction::ExportBatterySave => {
+                self.pick_battery_save(false);
+            }
+
             MenuAction::CloseRom => {
                 if let Err(error) = self.close_rom() {
                     self.report_error(error.to_string());
                 }
+            }
+
+            MenuAction::Settings => {
+                self.open_settings();
             }
 
             MenuAction::Exit => {
@@ -803,6 +1015,66 @@ impl ZeroGbApp {
         }
     }
 
+    /// Opens an editable draft of the storage preferences.
+    fn open_settings(&mut self) {
+        if self.settings.is_some() {
+            return;
+        }
+
+        self.help_page = None;
+
+        self.settings = Some(SettingsWindow::new(
+            self.configuration.current().storage.clone(),
+        ));
+
+        if let Some(session) = self.session.as_mut() {
+            session.emulator.set_buttons(Buttons::default());
+            session.emulator.set_audio_enabled(false);
+        }
+
+        self.reset_timing();
+    }
+
+    /// Closes settings and restores normal host behavior.
+    fn close_settings(&mut self) {
+        self.settings = None;
+
+        if let Some(session) = self.session.as_mut() {
+            session.emulator.set_audio_enabled(
+                !self.paused && !self.fast_forward && !self.faulted && self.audio_player.is_some(),
+            );
+        }
+
+        self.reset_timing();
+    }
+
+    /// Handles settings window commands.
+    fn draw_settings(&mut self, ctx: &egui::Context) {
+        let action = self.settings.as_mut().and_then(|window| window.draw(ctx));
+
+        match action {
+            Some(SettingsAction::Apply(storage)) => {
+                match self.configuration.apply_storage(storage) {
+                    Ok(()) => {
+                        self.close_settings();
+                    }
+
+                    Err(error) => {
+                        if let Some(window) = self.settings.as_mut() {
+                            window.report_error(error.to_string());
+                        }
+                    }
+                }
+            }
+
+            Some(SettingsAction::Cancel) => {
+                self.close_settings();
+            }
+
+            None => {}
+        }
+    }
+
     /// Toggles suspension of emulated hardware execution.
     fn toggle_pause(&mut self) {
         if self.session.is_none() || self.faulted {
@@ -844,6 +1116,11 @@ impl ZeroGbApp {
             return;
         }
 
+        self.finish_hardware_reset();
+    }
+
+    /// Restores host settings after replacing emulated hardware.
+    fn finish_hardware_reset(&mut self) {
         self.paused = false;
         self.faulted = false;
         self.fast_forward = false;
@@ -1073,10 +1350,19 @@ impl eframe::App for ZeroGbApp {
             }
         }
 
-        let drop_handled = self.handle_dropped_rom(ctx);
+        let drop_handled = if self.settings.is_none() {
+            self.handle_dropped_rom(ctx)
+        } else {
+            ctx.input_mut(|input| input.raw.dropped_files.clear());
+            false
+        };
 
         // Release retained widget focus during gameplay.
-        if self.session.is_some() && self.help_page.is_none() && !egui::Popup::is_any_open(ctx) {
+        if self.session.is_some()
+            && self.help_page.is_none()
+            && self.settings.is_none()
+            && !egui::Popup::is_any_open(ctx)
+        {
             ctx.memory_mut(|memory| {
                 if let Some(id) = memory.focused() {
                     memory.surrender_focus(id);
@@ -1096,7 +1382,8 @@ impl eframe::App for ZeroGbApp {
 
         // Prevent menu navigation from becoming
         // unintended Game Boy input.
-        let interface_active = egui::Popup::is_any_open(ctx) || self.help_page.is_some();
+        let interface_active =
+            egui::Popup::is_any_open(ctx) || self.help_page.is_some() || self.settings.is_some();
 
         if !interface_active && !menu_action && !drop_handled {
             self.handle_shortcuts(ctx);
@@ -1105,7 +1392,7 @@ impl eframe::App for ZeroGbApp {
         let control = ctx.input(|input| input.modifiers.command);
 
         // Advance the active cartridge only while running.
-        if self.session.is_some() && !self.faulted && !self.paused {
+        if self.session.is_some() && !self.faulted && !self.paused && self.settings.is_none() {
             if let Some(session) = &mut self.session {
                 session.emulator.set_buttons(
                     if control || interface_active || menu_action || drop_handled {
@@ -1149,10 +1436,12 @@ impl eframe::App for ZeroGbApp {
 
         interface::draw_help(ctx, &mut self.help_page);
 
+        self.draw_settings(ctx);
+
         self.update_window_title(ctx);
         self.update_configuration(ctx);
 
-        if self.session.is_some() && !self.paused && !self.faulted {
+        if self.session.is_some() && !self.paused && !self.faulted && self.settings.is_none() {
             ctx.request_repaint();
         } else if self.session.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));

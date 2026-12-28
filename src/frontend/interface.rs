@@ -15,6 +15,9 @@ const MAX_RECENT_ROMS: usize = 10;
 pub(super) enum MenuAction {
     OpenRom,
     OpenRecent(PathBuf),
+    ImportBatterySave,
+    ExportBatterySave,
+    Settings,
     CloseRom,
     Exit,
 
@@ -49,6 +52,8 @@ pub(super) struct MenuState<'a> {
     pub(super) title: Option<&'a str>,
     pub(super) rom_path: Option<&'a Path>,
     pub(super) recent_roms: &'a [PathBuf],
+    pub(super) battery_save_available: bool,
+    pub(super) settings_open: bool,
 
     pub(super) current_speed: RunSpeed,
     pub(super) fast_speed: RunSpeed,
@@ -95,6 +100,10 @@ pub(super) fn draw_menu_bar(ctx: &egui::Context, state: &MenuState<'_>) -> Optio
     let running = loaded && !state.faulted;
 
     egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+        if state.settings_open {
+            ui.disable();
+        }
+
         egui::MenuBar::new().ui(ui, |ui| {
             // File menu.
             ui.menu_button("File", |ui| {
@@ -117,23 +126,44 @@ pub(super) fn draw_menu_bar(ctx: &egui::Context, state: &MenuState<'_>) -> Optio
                                 .clicked()
                             {
                                 action = Some(MenuAction::OpenRecent(path.clone()));
-
-                                ui.separator();
-
-                                if ui
-                                    .add_enabled(
-                                        !state.recent_roms.is_empty(),
-                                        egui::Button::new("Clear History"),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(MenuAction::ClearRecentRoms);
-                                    ui.close();
-                                }
+                                ui.close();
                             }
+                        }
+
+                        ui.separator();
+
+                        if ui.button("Clear History").clicked() {
+                            action = Some(MenuAction::ClearRecentRoms);
+                            ui.close();
                         }
                     });
                 });
+
+                ui.separator();
+
+                if ui
+                    .add_enabled(
+                        state.battery_save_available,
+                        egui::Button::new("Import Battery Save..."),
+                    )
+                    .clicked()
+                {
+                    action = Some(MenuAction::ImportBatterySave);
+                    ui.close();
+                }
+
+                if ui
+                    .add_enabled(
+                        state.battery_save_available,
+                        egui::Button::new("Export Battery Save..."),
+                    )
+                    .clicked()
+                {
+                    action = Some(MenuAction::ExportBatterySave);
+                    ui.close();
+                }
+
+                ui.separator();
 
                 if ui
                     .add_enabled(loaded, egui::Button::new("Close ROM"))
@@ -141,6 +171,13 @@ pub(super) fn draw_menu_bar(ctx: &egui::Context, state: &MenuState<'_>) -> Optio
                     .clicked()
                 {
                     action = Some(MenuAction::CloseRom);
+                    ui.close();
+                }
+
+                ui.separator();
+
+                if ui.button("Settings...").clicked() {
+                    action = Some(MenuAction::Settings);
                     ui.close();
                 }
 
@@ -547,7 +584,7 @@ pub(super) fn draw_empty_state(ui: &mut egui::Ui) -> bool {
 
     let top_padding = ((ui.available_height() - 140.0) / 2.0).max(0.0);
     ui.add_space(top_padding);
-    
+
     ui.vertical_centered(|ui| {
         ui.add_space(12.0);
 

@@ -156,6 +156,55 @@ impl Emulator {
         self.bus.set_run_speed(speed);
     }
 
+    /// Prepares replacement hardware using imported battery RAM.
+    ///
+    /// The existing emulator remains unchanged until the
+    /// caller explicitly installs the replacement.
+    pub fn prepare_battery_import(&self, data: &[u8]) -> std::io::Result<Self> {
+        let cartridge = self.bus.cartridge();
+
+        let expected = cartridge
+            .battery_ram()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Cartridge has no battery-backed RAM",
+                )
+            })?
+            .len();
+
+        if data.len() != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Invalid save size: expected {} bytes, found {} bytes",
+                    expected,
+                    data.len()
+                ),
+            ));
+        }
+
+        // Reconstruct the cartridge using the original ROM.
+        let mut replacement =
+            Cartridge::new(cartridge.rom().to_vec()).map_err(std::io::Error::other)?;
+
+        // Install the imported battery-backed RAM.
+        replacement
+            .restore_battery_ram(data)
+            .map_err(std::io::Error::other)?;
+
+        // Preserve the current RTC independently of the
+        // imported raw battery RAM.
+        if let Some(snapshot) = cartridge.rtc_snapshot()
+            && !replacement.restore_rtc_snapshot(&snapshot, 0)
+        {
+            return Err(std::io::Error::other(
+                "Failed to preserve cartridge RTC during import",
+            ));
+        }
+
+        Ok(Self::new(replacement, self.model))
+    }
     /// Reinitializes the emulated hardware while preserving
     /// battery-backed cartridge RAM and RTC state.
     ///

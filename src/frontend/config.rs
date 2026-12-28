@@ -114,6 +114,66 @@ pub(super) struct StorageSettings {
 }
 
 impl StorageSettings {
+    /// Validates newly selected storage directories without
+    /// discarding unchanged, temporarily unavailable preferences.
+    fn validate_changes(&self, previous: &Self) -> io::Result<()> {
+        for (name, current, original) in [
+            ("ROMs", &self.rom_directory, &previous.rom_directory),
+            (
+                "Battery saves",
+                &self.save_directory,
+                &previous.save_directory,
+            ),
+            (
+                "Save states",
+                &self.save_state_directory,
+                &previous.save_state_directory,
+            ),
+            (
+                "Lua scripts",
+                &self.script_directory,
+                &previous.script_directory,
+            ),
+            (
+                "Screenshots",
+                &self.screenshot_directory,
+                &previous.screenshot_directory,
+            ),
+        ] {
+            if current == original {
+                continue;
+            }
+
+            let Some(directory) = current else {
+                // Resetting to defaults is always permitted.
+                continue;
+            };
+
+            if !directory.is_absolute() || directory.to_str().is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name}: directory must be an absolute Unicode path"),
+                ));
+            }
+
+            let metadata = fs::metadata(directory).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{name}: {}: {error}", directory.display()),
+                )
+            })?;
+
+            if !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name}: selected path is not a directory"),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Resolves the effective battery-save directory.
     ///
     /// Environment overrides take precedence over preferences.
@@ -426,6 +486,43 @@ impl ConfigStore {
     /// Returns the current configuration.
     pub(super) fn current(&self) -> &Config {
         &self.current
+    }
+
+    /// Validates and immediately persists storage preferences.
+    ///
+    /// Current preferences remain unchanged if persistence fails.
+    pub(super) fn apply_storage(&mut self, storage: StorageSettings) -> io::Result<()> {
+        storage.validate_changes(&self.current.storage)?;
+
+        if storage == self.current.storage {
+            return Ok(());
+        }
+
+        let path = self.path.as_ref().ok_or_else(|| {
+            io::Error::other("Configuration writes are disabled for this session")
+        })?;
+
+        let mut updated = self.current.clone();
+
+        updated.storage = storage;
+
+        match updated.replace_existing(path, &self.saved) {
+            Ok(()) => {
+                self.current = updated.clone();
+                self.saved = updated;
+                self.changed_at = None;
+
+                Ok(())
+            }
+
+            Err(error) => {
+                // Preserve the existing preferences and prevent
+                // repeated writes after a persistence conflict.
+                self.path = None;
+
+                Err(error)
+            }
+        }
     }
 
     /// Records a new configuration if preferences changed.
@@ -1324,4 +1421,225 @@ fn non_unicode_storage_path_does_not_disable_preferences() {
         loaded.storage.save_directory,
         original.storage.save_directory
     );
+}
+
+#[cfg(test)]
+mod settings_apply_tests {
+    use super::*;
+
+    #[test]
+    fn applying_storage_persists_pending_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+
+        let original = Config::default();
+        original.create_new(&path).unwrap();
+
+        let mut store = ConfigStore::new(Some(path.clone()), original);
+
+        let mut pending = store.current().clone();
+        pending.audio.volume = 25;
+
+        store.observe(pending, Instant::now());
+
+        let storage = StorageSettings {
+            save_directory: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        store.apply_storage(storage.clone()).unwrap();
+
+        let loaded = Config::load(&path).unwrap();
+
+        assert_eq!(loaded.storage, storage);
+        assert_eq!(loaded.audio.volume, 25);
+        assert!(!store.has_pending());
+    }
+
+    #[test]
+    fn invalid_relative_storage_does_not_disable_preference_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+
+        let original = Config::default();
+        original.create_new(&path).unwrap();
+
+        let mut store = ConfigStore::new(Some(path.clone()), original);
+
+        let mut pending = store.current().clone();
+        pending.audio.volume = 50;
+
+        store.observe(pending, Instant::now());
+
+        let storage = StorageSettings {
+            save_directory: Some(PathBuf::from("relative")),
+            ..Default::default()
+        };
+
+        let error = store.apply_storage(storage).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        assert!(store.current().storage.save_directory.is_none());
+        assert!(store.has_pending());
+
+        assert!(store.flush().unwrap());
+
+        assert_eq!(Config::load(&path).unwrap().audio.volume, 50);
+    }
+
+    #[test]
+    fn applying_storage_rejects_missing_directories_and_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+
+        let original = Config::default();
+        original.create_new(&path).unwrap();
+
+        let mut store = ConfigStore::new(Some(path.clone()), original);
+
+        let missing = directory.path().join("missing");
+        let file = directory.path().join("not-a-directory");
+
+        fs::write(&file, b"test").unwrap();
+
+        for invalid in [&missing, &file] {
+            let storage = StorageSettings {
+                save_directory: Some(invalid.to_path_buf()),
+                ..Default::default()
+            };
+
+            assert!(store.apply_storage(storage).is_err());
+        }
+
+        assert!(!missing.exists());
+
+        assert!(store.current().storage.save_directory.is_none());
+
+        assert!(
+            Config::load(&path)
+                .unwrap()
+                .storage
+                .save_directory
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn applying_storage_preserves_unchanged_unavailable_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+
+        let missing = directory.path().join("unavailable");
+
+        let mut original = Config::default();
+
+        original.storage.save_directory = Some(missing.clone());
+
+        original.create_new(&path).unwrap();
+
+        let mut store = ConfigStore::new(Some(path.clone()), original);
+
+        let mut changed = store.current().storage.clone();
+
+        changed.script_directory = Some(directory.path().to_path_buf());
+
+        store.apply_storage(changed.clone()).unwrap();
+
+        assert_eq!(Config::load(&path).unwrap().storage, changed);
+        assert_eq!(changed.save_directory, Some(missing));
+    }
+
+    #[test]
+    fn applying_storage_can_restore_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+
+        let mut original = Config::default();
+
+        original.storage.save_directory = Some(directory.path().to_path_buf());
+
+        original.create_new(&path).unwrap();
+
+        let mut store = ConfigStore::new(Some(path.clone()), original);
+
+        store.apply_storage(StorageSettings::default()).unwrap();
+
+        assert_eq!(
+            Config::load(&path).unwrap().storage,
+            StorageSettings::default()
+        );
+    }
+
+    #[test]
+    fn disabled_store_rejects_storage_changes() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let original = Config::default();
+
+        let mut store = ConfigStore::new(None, original.clone());
+
+        let changed = StorageSettings {
+            save_directory: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        assert!(store.apply_storage(changed).is_err());
+
+        assert_eq!(store.current(), &original);
+    }
+
+    #[test]
+    fn applying_storage_preserves_external_configuration_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+
+        let original = Config::default();
+        original.create_new(&path).unwrap();
+
+        let mut store = ConfigStore::new(Some(path.clone()), original.clone());
+
+        let mut external = original.clone();
+        external.audio.volume = 75;
+
+        external.replace_existing(&path, &original).unwrap();
+
+        let changed = StorageSettings {
+            save_directory: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        assert!(store.apply_storage(changed).is_err());
+
+        assert_eq!(store.current(), &original);
+        assert_eq!(Config::load(&path).unwrap(), external);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn applying_storage_rejects_non_unicode_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+
+        let original = Config::default();
+        original.create_new(&path).unwrap();
+
+        let mut store = ConfigStore::new(Some(path.clone()), original.clone());
+
+        let invalid = directory.path().join(OsString::from_vec(vec![0xFF]));
+
+        let storage = StorageSettings {
+            script_directory: Some(invalid),
+            ..Default::default()
+        };
+
+        let error = store.apply_storage(storage).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(store.current(), &original);
+        assert_eq!(Config::load(&path).unwrap(), original);
+    }
 }
