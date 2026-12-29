@@ -13,8 +13,38 @@ mod frontend;
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
 
+    let ui_requested =
+        (args.len() == 2 && args[1] == "--ui") || (args.len() == 3 && args[2] == "--ui");
+
+    // With the new graphical frontend enabled, launching
+    // without arguments opens the empty application.
+    if ui_requested || (args.len() == 1 && cfg!(feature = "desktop-ui")) {
+        #[cfg(feature = "desktop-ui")]
+        {
+            let initial_rom = if args.len() == 3 {
+                Some(std::path::Path::new(&args[1]))
+            } else {
+                None
+            };
+
+            return frontend::run_ui(initial_rom);
+        }
+
+        #[cfg(not(feature = "desktop-ui"))]
+        {
+            return Err("Build with --features desktop-ui \
+                to use the new interface."
+                .into());
+        }
+    }
+
     if args.len() < 2 || args.len() > 3 {
-        eprintln!("Usage: zerogb <rom_path> [instruction_limit | --gui]");
+        eprintln!(
+            "Usage: zerogb <rom_path> \
+            [instruction_limit | --gui | --ui]"
+        );
+
+        eprintln!("       zerogb --ui");
 
         std::process::exit(1);
     }
@@ -27,7 +57,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(value) if !graphical => value.parse()?,
         _ => 100,
     };
-
     let rom_data = fs::read(rom_path)?;
     let cartridge = Cartridge::new(rom_data)?;
     let header = cartridge.header();
@@ -133,7 +162,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             emulator.set_serial_capture(capture_serial);
 
-            frontend::run(&mut emulator, save_file.as_ref())?;
+            let frontend_result = frontend::run(&mut emulator, save_file.as_ref());
 
             // Persist remaining cartridge state on normal shutdown.
             if let Some(save) = save_file.as_ref() {
@@ -145,6 +174,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     println!("RTC saved on shutdown: {}", save.rtc_path().display());
                 }
             }
+            frontend_result?;
 
             return Ok(());
         }

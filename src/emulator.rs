@@ -155,6 +155,96 @@ impl Emulator {
     pub fn set_run_speed(&mut self, speed: RunSpeed) {
         self.bus.set_run_speed(speed);
     }
+
+    /// Prepares replacement hardware using imported battery RAM.
+    ///
+    /// The existing emulator remains unchanged until the
+    /// caller explicitly installs the replacement.
+    pub fn prepare_battery_import(&self, data: &[u8]) -> std::io::Result<Self> {
+        let cartridge = self.bus.cartridge();
+
+        let expected = cartridge
+            .battery_ram()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Cartridge has no battery-backed RAM",
+                )
+            })?
+            .len();
+
+        if data.len() != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Invalid save size: expected {} bytes, found {} bytes",
+                    expected,
+                    data.len()
+                ),
+            ));
+        }
+
+        // Reconstruct the cartridge using the original ROM.
+        let mut replacement =
+            Cartridge::new(cartridge.rom().to_vec()).map_err(std::io::Error::other)?;
+
+        // Install the imported battery-backed RAM.
+        replacement
+            .restore_battery_ram(data)
+            .map_err(std::io::Error::other)?;
+
+        // Preserve the current RTC independently of the
+        // imported raw battery RAM.
+        if let Some(snapshot) = cartridge.rtc_snapshot()
+            && !replacement.restore_rtc_snapshot(&snapshot, 0)
+        {
+            return Err(std::io::Error::other(
+                "Failed to preserve cartridge RTC during import",
+            ));
+        }
+
+        Ok(Self::new(replacement, self.model))
+    }
+    /// Reinitializes the emulated hardware while preserving
+    /// battery-backed cartridge RAM and RTC state.
+    ///
+    /// Dirty battery-backed RAM must be flushed before reset.
+    pub fn reset_hardware(&mut self) -> std::io::Result<()> {
+        let cartridge = self.bus.cartridge();
+
+        if cartridge.battery_ram_dirty() {
+            return Err(std::io::Error::other(
+                "Cartridge RAM must be saved before reset",
+            ));
+        }
+
+        // Rebuild the cartridge from the existing ROM bytes.
+        let mut replacement =
+            Cartridge::new(cartridge.rom().to_vec()).map_err(std::io::Error::other)?;
+
+        // Preserve battery-backed RAM.
+        if let Some(ram) = cartridge.battery_ram() {
+            replacement
+                .restore_battery_ram(ram)
+                .map_err(std::io::Error::other)?;
+        }
+
+        // Preserve the current RTC registers and fractional
+        // clock progression without advancing offline time.
+        if let Some(snapshot) = cartridge.rtc_snapshot()
+            && !replacement.restore_rtc_snapshot(&snapshot, 0)
+        {
+            return Err(std::io::Error::other(
+                "Failed to restore cartridge RTC during reset",
+            ));
+        }
+
+        // Replace the hardware only after the cartridge has
+        // been successfully reconstructed.
+        *self = Self::new(replacement, self.model);
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -465,5 +555,111 @@ mod tests {
         assert_eq!(emulator.bus().read_byte(0xFF02) & 0x80, 0);
 
         assert_eq!(emulator.bus().read_byte(0xFF0F) & 0x08, 0x08);
+    }
+
+    #[test]
+    fn hardware_reset_restores_post_boot_state() {
+        let mut emulator = create_test_emulator(&[0x00, 0x00, 0x00]);
+
+        emulator.step().unwrap();
+        emulator.step().unwrap();
+
+        emulator.bus.write_byte(0xC000, 0x42);
+
+        assert_ne!(emulator.cpu().registers.pc, 0x0100);
+
+        assert!(emulator.bus().clock().total_dots() > 0);
+
+        emulator.reset_hardware().unwrap();
+
+        assert_eq!(emulator.cpu().registers.pc, 0x0100);
+
+        assert_eq!(emulator.cpu().total_cycles(), 0);
+
+        assert_eq!(emulator.bus().clock().total_dots(), 0);
+
+        assert_eq!(emulator.bus().read_byte(0xC000), 0);
+    }
+
+    #[test]
+    fn hardware_reset_preserves_battery_ram_and_rtc() {
+        let mut rom = vec![0; 32 * 1024];
+
+        rom[0x0143] = 0xC0;
+        rom[0x0147] = 0x10;
+        rom[0x0148] = 0x00;
+        rom[0x0149] = 0x03;
+
+        let mut checksum = 0u8;
+
+        for &byte in &rom[0x0134..=0x014C] {
+            checksum = checksum.wrapping_sub(byte).wrapping_sub(1);
+        }
+
+        rom[0x014D] = checksum;
+
+        let mut cartridge = Cartridge::new(rom).unwrap();
+
+        let ram = vec![0x42; 32 * 1024];
+
+        cartridge.restore_battery_ram(&ram).unwrap();
+
+        let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+        // Enable cartridge RAM and access the RTC seconds.
+        emulator.bus.write_byte(0x0000, 0x0A);
+        emulator.bus.write_byte(0x4000, 0x08);
+        emulator.bus.write_byte(0xA000, 37);
+
+        emulator.step().unwrap();
+
+        let rtc_before = emulator.bus().cartridge().rtc_snapshot().unwrap();
+
+        emulator.reset_hardware().unwrap();
+
+        let cartridge = emulator.bus().cartridge();
+
+        assert_eq!(cartridge.battery_ram().unwrap(), ram.as_slice());
+
+        assert_eq!(cartridge.rtc_snapshot().unwrap(), rtc_before);
+
+        assert_eq!(emulator.cpu().registers.pc, 0x0100);
+    }
+
+    #[test]
+    fn hardware_reset_rejects_dirty_battery_ram() {
+        let mut rom = vec![0; 32 * 1024];
+
+        rom[0x0143] = 0xC0;
+        rom[0x0147] = 0x13;
+        rom[0x0148] = 0x00;
+        rom[0x0149] = 0x03;
+
+        let mut checksum = 0u8;
+
+        for &byte in &rom[0x0134..=0x014C] {
+            checksum = checksum.wrapping_sub(byte).wrapping_sub(1);
+        }
+
+        rom[0x014D] = checksum;
+
+        let cartridge = Cartridge::new(rom).unwrap();
+
+        let mut emulator = Emulator::new(cartridge, Model::Cgb);
+
+        emulator.bus.write_byte(0x0000, 0x0A);
+        emulator.bus.write_byte(0xA000, 0x42);
+
+        assert!(emulator.bus().cartridge().battery_ram_dirty());
+
+        emulator.step().unwrap();
+
+        let previous_pc = emulator.cpu().registers.pc;
+
+        assert!(emulator.reset_hardware().is_err());
+
+        assert_eq!(emulator.cpu().registers.pc, previous_pc);
+
+        assert_eq!(emulator.bus().read_byte(0xA000), 0x42);
     }
 }

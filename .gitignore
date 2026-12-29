@@ -2,6 +2,7 @@
 /target/
 /saves/
 /saves-*/
+/dist/
 
 # Game ROMs
 *.gb

@@ -1,5 +1,6 @@
 //! Native desktop audio playback.
 
+use super::diagnostics::Section;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::io;
@@ -253,29 +254,50 @@ impl AudioPlayer {
         }
     }
 
+    /// Collects playback diagnostics without waiting
+    /// for the audio callback to release the queue.
+    pub(super) fn diagnostics(&self) -> Section {
+        let mut section = Section::new("Audio");
+
+        section.row("Sample Rate", format!("{} Hz", AUDIO_SAMPLE_RATE));
+        section.row("Stream Failed", self.has_failed());
+
+        let fields = match self.queue.try_lock() {
+            Ok(queue) => (
+                queue.samples.len(),
+                queue.primed,
+                queue.underruns,
+                queue.dropped_frames,
+                queue.volume,
+                queue.muted,
+            ),
+
+            Err(error) => {
+                section.row("Queue Status", error.to_string());
+
+                return section;
+            }
+        };
+
+        let (queued, primed, underruns, dropped, volume, muted) = fields;
+
+        section.row(
+            "Queued Frames",
+            format!("{queued} / {AUDIO_BUFFER_CAPACITY}"),
+        );
+
+        section.row("Primed", primed);
+        section.row("Underruns", underruns);
+        section.row("Dropped Frames", dropped);
+        section.row("Volume", format!("{volume}%"));
+        section.row("Muted", muted);
+
+        section
+    }
+
     /// Prints playback queue diagnostics.
     pub(super) fn print_diagnostics(&self) {
-        if let Ok(queue) = self.queue.lock() {
-            println!();
-            println!("Audio Playback");
-            println!("--------------------------------");
-
-            println!(
-                "Queued Frames:  {} / {}",
-                queue.samples.len(),
-                AUDIO_BUFFER_CAPACITY,
-            );
-
-            println!("Primed:         {}", queue.primed);
-
-            println!("Underruns:      {}", queue.underruns);
-
-            println!("Dropped Frames: {}", queue.dropped_frames,);
-
-            println!("Volume:         {}%", queue.volume);
-
-            println!("Muted:          {}", queue.muted);
-        }
+        println!("\n{}", self.diagnostics());
     }
 
     /// Discards queued audio and requires playback to rebuffer.
@@ -284,6 +306,16 @@ impl AudioPlayer {
             queue.samples.clear();
 
             queue.primed = false;
+        }
+    }
+
+    /// Applies persistent frontend audio preferences.
+    #[cfg(feature = "desktop-ui")]
+    pub(super) fn apply_preferences(&self, volume: u8, muted: bool) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.volume = volume.min(100);
+
+            queue.muted = muted;
         }
     }
 }

@@ -42,7 +42,7 @@ Copyright (c) 2026 Marcus Clarahan.
 - [x] Joypad input
 - [x] Hardware diagnostic tools
 - [ ] Audio accuracy improvements
-- [ ] Improved desktop user interface
+- [x] Improved desktop user interface
 - [ ] Configurable keyboard and controller bindings
 - [ ] Fast-forward functionality
 - [ ] Save states
